@@ -1,0 +1,13 @@
+# Python / venv
+.venv/
+__pycache__/
+*.pyc
+
+# Persönliche Daten: Browser-Profil (enthält deine Login-Session!), Backups, Logs
+.browser-profile/
+backup/
+reinsert-log.jsonl
+screenshots/
+
+# Claude Code
+.claude/
