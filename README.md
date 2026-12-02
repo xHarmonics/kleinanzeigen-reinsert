@@ -217,10 +217,22 @@ Bei jedem Fehler bleibt die alte Anzeige bestehen.
 
 ## Wichtig zu wissen
 
+- **Nicht jede Kategorie ist getestet:** Geprüft wurden bisher nur **Haus & Garten** und **Elektronik**
+  (mit Versand). Bei **Autos, Immobilien, Jobs und Dienstleistungen** gibt es viele Spezialfelder. Das
+  Programm vergleicht deshalb vor dem Absenden **alle** Felder des Formulars mit dem Original. Weicht
+  etwas ab, bricht es ab, **bevor** etwas veröffentlicht oder gelöscht wird. Beginne in solchen Kategorien
+  mit **einer** Anzeige (`auto --dry-run --ad ID`, dann `auto --ad ID`) und sieh nach, ob das Ergebnis
+  stimmt. Ein Feld, das bewusst abweichen darf, nimmst du mit `--ignore-field NAME` vom Vergleich aus.
 - **Gemerkte Anzeigen:** Wer deine Anzeige auf der Merkliste hat, hat danach einen Link auf die
   gelöschte Anzeige.
-- **Nicht zu oft:** Stelle Anzeigen nur dann neu ein, wenn es nötig ist, nicht täglich. Zwischen zwei
-  Anzeigen wartet das Programm automatisch etwa 30 Sekunden.
+- **Nicht zu oft, nicht wiederholt testen:** Stelle Anzeigen nur dann neu ein, wenn es nötig ist, nicht
+  täglich. Jeder Lauf (auch ein Probelauf) ruft viele Seiten von Kleinanzeigen ab. **Mehrere Läufe
+  hintereinander können dazu führen, dass Kleinanzeigen deinen IP-Bereich vorübergehend sperrt**
+  („IP-Bereich vorübergehend gesperrt"). Zwischen zwei Anzeigen wartet das Programm automatisch etwa
+  30 Sekunden.
+- **Bei einer Sperre stoppt das Programm sofort** und startet für 2 Stunden nicht mehr von selbst
+  (Rückgabewert 2). Warte, bis `kleinanzeigen.de` in deinem normalen Browser wieder funktioniert.
+  Infos von Kleinanzeigen: [themen.kleinanzeigen.de/ip-eingeschraenkt](https://themen.kleinanzeigen.de/ip-eingeschraenkt).
 - **Probelauf-Entwürfe:** Ein Probelauf lädt die Bilder hoch. Bei Kleinanzeigen kann dadurch ein
   **Entwurf** übrig bleiben, den du in „Meine Anzeigen" bei Bedarf löschen kannst.
 - **Bilder** werden von Kleinanzeigen beim Hochladen neu komprimiert, sie sehen aber gleich aus.
@@ -243,6 +255,16 @@ kein Roboter" oder ein Cookie-Banner, dort bestätigen bzw. entscheiden. Das Pro
 
 **„Das Browserfenster wurde geschlossen"** – Das Fenster darf während eines Laufs nicht geschlossen
 werden. Einfach neu starten. Die alte Anzeige ist in diesem Fall nicht verloren.
+
+**„STOPP: Kleinanzeigen verweigert den Zugriff"** – Kleinanzeigen hat deinen IP-Bereich vorübergehend
+gesperrt. Das Programm hat sofort aufgehört. Nichts wurde gelöscht. Warte einige Stunden, prüfe im
+normalen Browser, ob `kleinanzeigen.de` wieder geht, und starte erst dann neu. Das Programm weigert sich
+2 Stunden lang, von selbst zu starten (nur mit `--ignore-block`, davon rate ich ab).
+
+**„Neues Formular weicht vom Original ab"** – Das Programm hat einen Unterschied zwischen deiner
+Anzeige und dem neuen Formular gefunden (typisch bei Kategorien mit Spezialfeldern) und deshalb
+abgebrochen. Die alte Anzeige ist unverändert. Die Meldung nennt die betroffenen Felder. Bitte als
+*Issue* melden (ohne persönliche Daten), damit die Kategorie unterstützt werden kann.
 
 **Es kam eine Fehlermeldung** – Sie steht im Terminal, dazu gibt es einen Screenshot im Ordner
 `screenshots/`. Die **alte Anzeige wurde dann nicht gelöscht.** Steht dort „Bitte Meine Anzeigen
@@ -284,6 +306,8 @@ Beispiele nutzen `./start.sh`, unter Windows einfach `start.bat` schreiben.
 | `--wait N` | `auto` | Countdown in Sekunden vor dem Start, `0` = sofort | 15 |
 | `--delay N` | `auto`, `reinsert` | Pause in Sekunden zwischen zwei Anzeigen (plus 0 bis 10 s zufällig) | 30 |
 | `--yes` | `reinsert` | nicht vor jeder Anzeige nachfragen | fragt nach |
+| `--ignore-field NAME` | `auto`, `reinsert` | dieses Formularfeld beim Vergleich mit dem Original ignorieren (mehrfach möglich) | keins |
+| `--ignore-block` | alle (**vor** dem Befehl) | 2-Stunden-Wartezeit nach einer Sperre durch Kleinanzeigen übergehen (nicht empfohlen) | aus |
 | `--browser-path PFAD` | alle (**vor** dem Befehl) | bestimmten Browser verwenden; alternativ Umgebungsvariable `KLEINANZEIGEN_BROWSER` | automatisch |
 | `-h`, `--help` | alle | Hilfe anzeigen | |
 
@@ -311,7 +335,7 @@ unter Windows `.venv\Scripts\python kleinanzeigen_reinsert.py <Befehl>`.
 - **Backups:** `backup/<Anzeigen-ID>-<Datum>/` mit `ad.json` und `images/`
 - **Protokoll:** `reinsert-log.jsonl` (Ereignisse `published`, `deleted`, `error`), **Screenshots** bei
   Fehlern in `screenshots/`
-- **Rückgabewert** (für eigene Skripte): `0` = alles gut, `1` = mindestens ein Fehler, `130` = per Strg+C abgebrochen
+- **Rückgabewert** (für eigene Skripte): `0` = alles gut, `1` = mindestens ein Fehler, `2` = von Kleinanzeigen gesperrt (Lauf sofort beendet), `130` = per Strg+C abgebrochen
 
 ## Dateien und Datenschutz
 
@@ -323,10 +347,11 @@ unter Windows `.venv\Scripts\python kleinanzeigen_reinsert.py <Befehl>`.
 | `.browser-profile/` | **deine Login-Session** (wie ein normales Browserprofil) |
 | `backup/` | Sicherungen deiner Anzeigen (Text + Bilder) |
 | `screenshots/`, `reinsert-log.jsonl` | Fehlerbilder und Protokoll |
+| `.blocked` | Zeitstempel einer Sperre durch Kleinanzeigen (wird bei Erfolg wieder gelöscht) |
 
 Alles läuft **lokal auf deinem Rechner**. Es gibt keinen Server und keine Weitergabe von Daten, das
 Programm kommuniziert nur mit kleinanzeigen.de. Dein Passwort wird nicht gespeichert, nur die
-Browser-Session. Die vier lokalen Ordner/Dateien stehen in der `.gitignore`. **Gib den Ordner
+Browser-Session. Alle lokalen Ordner/Dateien stehen in der `.gitignore`. **Gib den Ordner
 `.browser-profile/` niemals weiter**, denn wer ihn hat, ist in deinem Konto eingeloggt.
 
 ## Technik in Kürze
@@ -338,8 +363,9 @@ dass beide übereinstimmen. Es nutzt keine inoffizielle Kleinanzeigen-API.
 
 ## Status
 
-Entwickelt und getestet mit einem privaten Konto auf **macOS (Brave)**. Windows und Linux sind
-vorbereitet, aber noch nicht ausgiebig getestet. **Rückmeldungen und Fehlerberichte sind willkommen**
+Entwickelt und getestet mit einem privaten Konto auf **macOS (Brave)**, Kategorien **Haus & Garten** und
+**Elektronik**. **Autos und Immobilien sind nicht getestet.** Windows und Linux sind vorbereitet, aber
+noch nicht ausgiebig getestet. **Rückmeldungen und Fehlerberichte sind willkommen**
 (bitte als *Issue* auf GitHub, am besten mit der Fehlermeldung aus dem Terminal und dem Screenshot,
 nach dem Entfernen persönlicher Daten). Noch nicht getestet: Konten mit mehr als einer Seite „Meine
 Anzeigen" und Gewerbekonten.

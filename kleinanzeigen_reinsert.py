@@ -31,7 +31,8 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
+from urllib.parse import urlparse
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 from playwright.sync_api import Error as PWError
@@ -47,6 +48,8 @@ PROFILE_DIR = ROOT / ".browser-profile"
 BACKUP_DIR = ROOT / "backup"
 SHOT_DIR = ROOT / "screenshots"
 LOG_FILE = ROOT / "reinsert-log.jsonl"
+BLOCK_FILE = ROOT / ".blocked"  # Zeitstempel der letzten Sperre durch Kleinanzeigen
+BLOCK_COOLDOWN_MIN = 120  # so lange startet das Script nach einer Sperre nicht von selbst neu
 
 # Bildregel für den Download der Originalbilder (öffentliche Regel der Anzeigenseite).
 IMAGE_RULE = "$_59.JPG"
@@ -61,6 +64,16 @@ class ReinsertError(RuntimeError):
     def __init__(self, message: str, old_untouched: bool = True) -> None:
         super().__init__(message)
         self.old_untouched = old_untouched
+
+
+class BlockedError(ReinsertError):
+    """Kleinanzeigen verweigert den Zugriff (z. B. 'IP-Bereich vorübergehend gesperrt'). Der Lauf stoppt sofort."""
+
+
+# Von Kleinanzeigen abgelehnte Anfragen (HTTP 403/429) des aktuellen Laufs, siehe _on_response().
+DENIED: List[str] = []
+# Formularfelder, die der Nutzer per --ignore-field vom Vergleich ausgenommen hat.
+IGNORE_FIELDS: Set[str] = set()
 
 
 # --------------------------------------------------------------------------
@@ -158,6 +171,7 @@ def open_context(pw, headless: bool, browser_path: Optional[str]) -> BrowserCont
             subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
     ctx = pw.chromium.launch_persistent_context(**kwargs)
     ctx.set_default_timeout(20_000)
+    ctx.on("response", _on_response)
     return ctx
 
 
@@ -165,6 +179,82 @@ def log_event(event: Dict[str, Any]) -> None:
     event = {"time": datetime.now().isoformat(timespec="seconds"), **event}
     with LOG_FILE.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+# --------------------------------------------------------------------------
+# Sperr-Erkennung: Wenn Kleinanzeigen den Zugriff verweigert, sofort aufhören
+# --------------------------------------------------------------------------
+BLOCK_RX = re.compile(r"vor[uü]bergehend gesperrt|ip-eingeschr|unsichere versuche", re.I)
+
+
+def _on_response(resp) -> None:
+    """Merkt sich abgelehnte (403/429) Anfragen an Kleinanzeigen, ohne Seiteninhalt oder Parameter zu speichern."""
+    try:
+        if resp.status in (403, 429) and resp.request.resource_type in ("document", "xhr", "fetch"):
+            parts = urlparse(resp.url)
+            if (parts.hostname or "").endswith("kleinanzeigen.de"):
+                DENIED.append(f"HTTP {resp.status} {parts.path[:80]}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def check_blocked(page: Page, resp=None, strict: bool = True) -> None:
+    """Wirft BlockedError, wenn Kleinanzeigen die Sperrseite zeigt (oder bei strict: HTTP 403/429 liefert)."""
+    hit = ""
+    if "ip-eingeschraenkt" in page.url:
+        hit = page.url
+    else:
+        try:
+            text = page.evaluate(
+                "() => [document.title, ...[...document.querySelectorAll('h1, h2')].slice(0, 4)"
+                ".map(h => h.innerText)].join(' | ')")
+        except PWError:  # Seite lädt gerade um
+            text = ""
+        if BLOCK_RX.search(text or ""):
+            hit = text
+    status = resp.status if resp is not None else 0
+    if hit or (strict and status in (403, 429)):
+        raise BlockedError(
+            "Kleinanzeigen verweigert den Zugriff"
+            + (f" (HTTP {status})" if status in (403, 429) else "")
+            + (f": „{hit[:80]}“" if hit else "") + ".")
+
+
+def goto(page: Page, url: str, *, strict: bool = True, **kwargs: Any):
+    """page.goto mit Sperr-Erkennung. strict=False toleriert HTTP 403 (z. B. Bot-Check beim Login)."""
+    try:
+        resp = page.goto(url, **kwargs)
+    except PWTimeout:
+        check_blocked(page, None, strict=False)
+        raise
+    check_blocked(page, resp, strict=strict)
+    return resp
+
+
+def raise_if_denied() -> None:
+    """Hat Kleinanzeigen während dieser Anzeige Anfragen abgelehnt, ist weiterzumachen sinnlos und schädlich."""
+    if DENIED:
+        seen = ", ".join(sorted(set(DENIED))[:3])
+        DENIED.clear()
+        raise BlockedError(f"Kleinanzeigen hat Anfragen abgelehnt ({seen}), wahrscheinlich eine Sperre.")
+
+
+def check_cooldown(ignore: bool) -> None:
+    """Nach einer Sperre nicht sofort wieder anfragen: Jeder Versuch verlängert die Sperre eher."""
+    if ignore or not BLOCK_FILE.exists():
+        return
+    try:
+        since = datetime.fromisoformat(BLOCK_FILE.read_text(encoding="utf-8").strip())
+    except ValueError:
+        BLOCK_FILE.unlink(missing_ok=True)
+        return
+    left = BLOCK_COOLDOWN_MIN * 60 - (datetime.now() - since).total_seconds()
+    if left > 0:
+        raise ReinsertError(
+            f"Kleinanzeigen hat den Zugriff zuletzt um {since:%H:%M} Uhr gesperrt. Bitte noch ca. "
+            f"{int(left // 60) + 1} Minuten nichts senden, sonst dauert die Sperre länger. "
+            "Prüfe zwischendurch, ob kleinanzeigen.de im normalen Browser wieder geht. "
+            "(Trotzdem starten: --ignore-block)")
 
 
 # --------------------------------------------------------------------------
@@ -176,7 +266,7 @@ def on_my_ads(page: Page) -> bool:
 
 def ensure_logged_in(page: Page, wait_minutes: int = 10) -> None:
     try:
-        page.goto(URL_MY_ADS, wait_until="commit", timeout=60_000)
+        goto(page, URL_MY_ADS, strict=False, wait_until="commit", timeout=60_000)
     except PWTimeout:
         say("Seite lädt langsam, warte weiter ...")
     # Weiterleitungen (Login, Bot-Check) abwarten, ohne vorschnell abzubrechen.
@@ -184,11 +274,13 @@ def ensure_logged_in(page: Page, wait_minutes: int = 10) -> None:
     announced = False
     stable_since: Optional[float] = None
     while time.time() < deadline:
+        check_blocked(page, None, strict=False)  # Sperrseite liegt evtl. auch unter der Meine-Anzeigen-URL
         if on_my_ads(page):
             stable_since = stable_since or time.time()
             if time.time() - stable_since >= 2:  # kurz stabil auf der Seite
                 if announced:
                     say("Login erkannt.")
+                BLOCK_FILE.unlink(missing_ok=True)  # Zugriff klappt wieder
                 return
         else:
             stable_since = None
@@ -201,8 +293,10 @@ def ensure_logged_in(page: Page, wait_minutes: int = 10) -> None:
     raise ReinsertError("Login nicht erkannt (Zeitlimit).")
 
 
-def go_my_ads(page: Page) -> None:
-    page.goto(URL_MY_ADS, wait_until="domcontentloaded")
+def go_my_ads(page: Page, reuse_current: bool = False) -> None:
+    """Öffnet 'Meine Anzeigen'. reuse_current=True spart den Seitenaufruf, wenn man schon dort ist."""
+    if not (reuse_current and on_my_ads(page)):
+        goto(page, URL_MY_ADS, wait_until="domcontentloaded")
     try:
         page.wait_for_selector('li[data-testid="ad-card"]', timeout=15_000)
     except PWTimeout:
@@ -240,8 +334,8 @@ NEXT_PAGE_JS = """
 """
 
 
-def list_ads(page: Page) -> List[Dict[str, Any]]:
-    go_my_ads(page)
+def list_ads(page: Page, reuse_current: bool = False) -> List[Dict[str, Any]]:
+    go_my_ads(page, reuse_current)
     ads: List[Dict[str, Any]] = []
     seen = set()
     for _ in range(50):  # Sicherheitslimit gegen Endlosschleifen
@@ -285,13 +379,15 @@ FORM_STATE_JS = """
     const m = e.name && e.name.match(/^attributeMap\\[(.+)\\]$/);
     if (!m) continue;
     const key = m[1];
-    const a = attrs[key] || (attrs[key] = {key, value: '', kind: 'hidden', label: ''});
+    const a = attrs[key] || (attrs[key] = {key, value: '', kind: 'hidden', label: '', values: []});
     if (e.type === 'radio') {
       a.kind = 'radio';
       if (e.checked) a.value = e.value;
     } else if (e.type === 'checkbox') {
+      // Auch Gruppen mit mehreren Haken (z. B. Ausstattung bei Autos): alle angehakten Werte merken.
       a.kind = 'checkbox';
-      a.value = e.checked ? (e.value || 'on') : '';
+      if (e.checked) a.values.push(e.value || 'on');
+      a.value = a.values.slice().sort().join('|');
     } else if (e.type === 'hidden') {
       a.value = e.value;
       const combo = f.querySelector('button[role="combobox"][id="' + key + '"]');
@@ -303,6 +399,7 @@ FORM_STATE_JS = """
       }
     } else {
       a.kind = 'input';
+      a.tag = e.tagName.toLowerCase();
       a.value = e.value;
     }
   }
@@ -323,6 +420,26 @@ FORM_STATE_JS = """
   out.contactName = val('#ad-name');
   const phone = q('input[name="phoneNumber"]');
   out.phoneNumber = phone ? phone.value : '';
+
+  // Sicherheitsnetz für jede Kategorie: ALLE übrigen benannten Felder erfassen, damit nichts
+  // unbemerkt verloren geht (Autos, Immobilien, Jobs ... haben viele Spezialfelder).
+  const SKIP = /^(_csrf|trackingId|postAdWenkseSessionId|adId|adDraftUuid|articles|marketingOptIn|adImages\\[.*|attributeMap\\[.*|shippingOptions\\[.*)$/;
+  const NOT_FIELD = ['button', 'submit', 'reset', 'image', 'file', 'password'];
+  const fields = {}, hidden = {};
+  for (const e of f.elements) {
+    const name = e.name;
+    if (!name || SKIP.test(name)) continue;
+    const t = (e.type || '').toLowerCase();
+    if (NOT_FIELD.includes(t) || e.tagName === 'FIELDSET' || e.tagName === 'OUTPUT') continue;
+    if (e.closest('dialog') || e.closest('#ad-category-picker')) continue;
+    if (t === 'hidden') { (hidden[name] = hidden[name] || []).push(e.value); continue; }
+    const kind = (t === 'radio' || t === 'checkbox') ? t : (e.tagName === 'SELECT' ? 'select' : 'text');
+    const d = fields[name] || (fields[name] = {kind, values: []});
+    if (kind === 'radio' || kind === 'checkbox') { if (e.checked) d.values.push(e.value || 'on'); }
+    else if (e.value !== '') d.values.push(e.value);
+  }
+  out.fields = fields;
+  out.hiddenFields = hidden;  // nur zur Diagnose im Backup, wird nicht verglichen
   return out;
 }
 """
@@ -336,7 +453,7 @@ def read_form(page: Page) -> Dict[str, Any]:
 
 
 def scrape_ad(page: Page, ad_id: str) -> Dict[str, Any]:
-    page.goto(URL_EDIT_AD.format(ad_id), wait_until="domcontentloaded")
+    goto(page, URL_EDIT_AD.format(ad_id), wait_until="domcontentloaded")
     page.wait_for_selector("#ad-title", timeout=20_000)
     page.wait_for_function("document.querySelector('#ad-description') !== null")
     pause(0.8, 1.5)
@@ -480,13 +597,73 @@ def fill_attribute(page: Page, a: Dict[str, Any]) -> None:
         click_label_or_check(page, f'{name_sel}[value="{attr_sel(value)}"]')
         pause()
     elif kind == "checkbox":
-        cb = page.locator(name_sel).first
-        if not cb.is_checked():
-            click_label_or_check(page, name_sel)
+        # Einzelner Haken oder Gruppe: genau die Werte aus dem Original anhaken, alle anderen nicht.
+        wanted = set(a.get("values") or [value])
+        for box in page.locator(name_sel).all():
+            if box.is_checked() != ((box.get_attribute("value") or "on") in wanted):
+                toggle_box(page, box)
+                pause(0.2, 0.5)
     elif kind == "input":
-        page.locator(name_sel).first.fill(value)
+        if a.get("tag") == "select":
+            page.locator(name_sel).first.select_option(value)
+        else:
+            page.locator(name_sel).first.fill(value)
     else:
         say(f"  ! Eigenschaft '{key}' ({kind}) kann nicht automatisch gesetzt werden.")
+
+
+def toggle_box(page: Page, box) -> None:
+    """Schaltet eine Checkbox um (über ihr Label, falls vorhanden, sonst direkt)."""
+    box_id = box.get_attribute("id")
+    label = page.locator(f'label[for="{attr_sel(box_id)}"]') if box_id else None
+    if label is not None and label.count():
+        label.first.click()
+    else:
+        box.set_checked(not box.is_checked(), force=True)
+
+
+def field_values(spec: Optional[Dict[str, Any]]) -> List[str]:
+    """Normalisierte, sortierte, nicht leere Werte eines Formularfelds (für den Vergleich)."""
+    return sorted(v for v in (norm(x) for x in ((spec or {}).get("values") or [])) if v)
+
+
+def set_field(page: Page, name: str, spec: Dict[str, Any]) -> None:
+    """Allgemeiner Rückfall für Felder, die das Script nicht kennt: Wert aus dem Original übernehmen."""
+    sel = f'[name="{attr_sel(name)}"]'
+    loc = page.locator(sel)
+    if loc.count() == 0:
+        raise ReinsertError(f"Das Feld '{name}' gibt es im neuen Formular nicht.")
+    kind, vals = spec["kind"], [v for v in spec["values"] if v != ""]
+    if kind == "checkbox":
+        for box in loc.all():
+            if box.is_checked() != ((box.get_attribute("value") or "on") in vals):
+                toggle_box(page, box)
+    elif kind == "radio":
+        if not vals:
+            raise ReinsertError(f"Das Feld '{name}' lässt sich nicht abwählen.")
+        click_label_or_check(page, f'{sel}[value="{attr_sel(vals[0])}"]')
+    elif kind == "select":
+        if vals:
+            loc.first.select_option(vals[0])
+    else:
+        loc.first.fill(vals[0] if vals else "")
+
+
+def fill_extra_fields(page: Page, ad: Dict[str, Any]) -> None:
+    """Übernimmt alle sonstigen Formularfelder des Originals, die nach dem normalen Ausfüllen noch abweichen."""
+    old_fields = ad.get("fields") or {}
+    if not old_fields:
+        return
+    current = read_form(page).get("fields") or {}
+    for name, spec in old_fields.items():
+        if name in IGNORE_FIELDS or field_values(spec) == field_values(current.get(name)):
+            continue
+        try:
+            set_field(page, name, spec)
+            pause(0.3, 0.7)
+        except Exception as exc:  # noqa: BLE001
+            reason = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
+            say(f"  ! Feld '{name}' konnte nicht übernommen werden: {reason}")
 
 
 def click_label_or_check_in(dlg, selector: str) -> None:
@@ -537,7 +714,7 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
 
 
 def fill_new_ad(page: Page, ad: Dict[str, Any], image_files: List[str]) -> None:
-    page.goto(URL_NEW_AD, wait_until="domcontentloaded")
+    goto(page, URL_NEW_AD, wait_until="domcontentloaded")
     page.wait_for_selector("#ad-title", timeout=20_000)
     pause(1.0, 2.0)
 
@@ -587,6 +764,9 @@ def fill_new_ad(page: Page, ad: Dict[str, Any], image_files: List[str]) -> None:
         page.locator('input[name="phoneNumber"]').fill(ad["phoneNumber"])
     pause()
 
+    # Alles, was das Script nicht ausdrücklich kennt (Spezialfelder anderer Kategorien), allgemein nachziehen.
+    fill_extra_fields(page, ad)
+
 
 def norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\r\n", "\n")).strip()
@@ -614,7 +794,20 @@ def diff_forms(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     for a in old["attributes"]:
         if a["value"] != "":
             cmp(f"Eigenschaft {a['key']}", a["value"], new_attrs.get(a["key"]))
+    # Alle übrigen benannten Felder: nichts darf im neuen Formular fehlen oder anders sein.
+    new_fields = new.get("fields") or {}
+    for name, spec in (old.get("fields") or {}).items():
+        if name not in IGNORE_FIELDS:
+            cmp(f"Feld {name}", field_values(spec), field_values(new_fields.get(name)))
     return problems
+
+
+def diff_warnings(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
+    """Felder, die nur im neuen Formular einen Wert haben (z. B. Voreinstellungen). Nur ein Hinweis, kein Abbruch."""
+    old_fields = old.get("fields") or {}
+    return [f"Feld {name} hat neu den Wert {field_values(spec)!r}, im Original keinen"
+            for name, spec in (new.get("fields") or {}).items()
+            if name not in IGNORE_FIELDS and field_values(spec) and not field_values(old_fields.get(name))]
 
 
 SUBMIT_RX = re.compile(r"^(Anzeige (aufgeben|veröffentlichen|speichern)|Veröffentlichen|Anzeige jetzt aufgeben)$", re.I)
@@ -646,8 +839,9 @@ DELETE_CONFIRM_RX = re.compile(r"^(Anzeige )?(endgültig )?(löschen|bestätigen
 
 
 def delete_ad(page: Page, ad_id: str) -> None:
-    go_my_ads(page)
     card = page.locator(f'li[data-testid="ad-card"][data-adid="{ad_id}"]')
+    if not (on_my_ads(page) and card.count()):  # nach dem Auflisten oft schon dort: spart einen Seitenaufruf
+        go_my_ads(page)
     for _ in range(20):
         if card.count():
             break
@@ -684,8 +878,12 @@ def delete_ad(page: Page, ad_id: str) -> None:
 # Ablauf pro Anzeige
 # --------------------------------------------------------------------------
 def reinsert_one(ctx: BrowserContext, page: Page, ad_id: str, *, dry_run: bool,
-                 keep_old: bool, assume_yes: bool) -> bool:
-    """True = erledigt (bzw. Probelauf fertig), False = übersprungen."""
+                 keep_old: bool, assume_yes: bool, known_ids: Optional[Set[str]] = None) -> bool:
+    """True = erledigt (bzw. Probelauf fertig), False = übersprungen.
+
+    known_ids: bereits bekannte Anzeigen-IDs (spart einen Seitenaufruf); wird laufend ergänzt.
+    """
+    DENIED.clear()
     say(f"\n=== Anzeige {ad_id} ===")
     ad = scrape_ad(page, ad_id)
     say(f"  Titel: {ad['title']}")
@@ -694,13 +892,22 @@ def reinsert_one(ctx: BrowserContext, page: Page, ad_id: str, *, dry_run: bool,
     backup = backup_ad(ctx, ad)
     say(f"  Backup: {backup}")
 
-    ids_before = {a["id"] for a in list_ads(page)}
+    if known_ids is None:
+        known_ids = set()
+    if not known_ids:
+        known_ids.update(a["id"] for a in list_ads(page))
+    ids_before = set(known_ids)
     fill_new_ad(page, ad, [str(p) for p in sorted((backup / "images").iterdir())])
     new_state = read_form(page)
     problems = diff_forms(ad, new_state)
     if problems:
         screenshot(page, "abweichung")
-        raise ReinsertError("Neues Formular weicht vom Original ab:\n    " + "\n    ".join(problems))
+        raise_if_denied()
+        raise ReinsertError(
+            "Neues Formular weicht vom Original ab:\n    " + "\n    ".join(problems)
+            + "\n    (Ein Feld, das bewusst abweichen darf, lässt sich mit --ignore-field NAME ausnehmen.)")
+    for hint in diff_warnings(ad, new_state):
+        say(f"  Hinweis: {hint}")
     say("  Formular geprüft: identisch mit dem Original.")
 
     if dry_run:
@@ -718,6 +925,7 @@ def reinsert_one(ctx: BrowserContext, page: Page, ad_id: str, *, dry_run: bool,
     new_id = submit_new_ad(page)
     try:
         ads_after = list_ads(page)
+        known_ids.update(a["id"] for a in ads_after)
         created = [a for a in ads_after if a["id"] not in ids_before]
         if new_id is None and len(created) == 1:
             new_id = created[0]["id"]
@@ -765,19 +973,22 @@ def describe_error(page: Page, exc: Exception) -> ReinsertError:
 
 
 def run_batch(ctx: BrowserContext, page: Page, ads: List[Dict[str, Any]], *, dry_run: bool,
-              keep_old: bool, assume_yes: bool, delay: int) -> int:
+              keep_old: bool, assume_yes: bool, delay: int, known_ids: Optional[Set[str]] = None) -> int:
     ok = failed = skipped = 0
+    known_ids = set(known_ids or ())
     for i, a in enumerate(ads):
         try:
-            if reinsert_one(ctx, page, a["id"], dry_run=dry_run, keep_old=keep_old, assume_yes=assume_yes):
+            if reinsert_one(ctx, page, a["id"], dry_run=dry_run, keep_old=keep_old, assume_yes=assume_yes,
+                            known_ids=known_ids):
                 ok += 1
             else:
                 skipped += 1
-        except (KeyboardInterrupt, SystemExit):
-            raise
+        except (KeyboardInterrupt, SystemExit, BlockedError):
+            raise  # bei einer Sperre sofort den ganzen Lauf beenden, keine weitere Anfrage mehr
         except Exception as exc:  # noqa: BLE001  (ReinsertError + unerwartete Playwright-Fehler)
             if "has been closed" in str(exc) or "Target closed" in str(exc):
                 raise
+            raise_if_denied()
             err = describe_error(page, exc)
             failed += 1
             say(f"  FEHLER: {err}")
@@ -838,6 +1049,7 @@ MENU = """
 
 
 def interactive_menu(ctx: BrowserContext, page: Page, delay: int) -> int:
+    first = True
     while True:
         say(MENU)
         choice = ask("Deine Wahl: ")
@@ -847,7 +1059,9 @@ def interactive_menu(ctx: BrowserContext, page: Page, delay: int) -> int:
             say("Bitte 0, 1, 2, 3 oder 4 eingeben.")
             continue
         say("\nLese Anzeigen ...")
-        ads = list_ads(page)
+        ads = list_ads(page, reuse_current=first)  # direkt nach dem Login schon auf der richtigen Seite
+        first = False
+        known = {a["id"] for a in ads}
         if choice == "1":
             for a in ads:
                 flag = "  [pausiert]" if a["paused"] else "  [reserviert]" if a["reserved"] else ""
@@ -862,7 +1076,8 @@ def interactive_menu(ctx: BrowserContext, page: Page, delay: int) -> int:
                 say(f"  -> {backup_ad(ctx, scrape_ad(page, a['id']))}")
             continue
         if choice == "3":
-            run_batch(ctx, page, chosen, dry_run=True, keep_old=False, assume_yes=True, delay=delay)
+            run_batch(ctx, page, chosen, dry_run=True, keep_old=False, assume_yes=True, delay=delay,
+                      known_ids=known)
             continue
         say("\nDiese Anzeigen werden NEU EINGESTELLT und die alten danach GELÖSCHT:")
         for a in chosen:
@@ -871,11 +1086,12 @@ def interactive_menu(ctx: BrowserContext, page: Page, delay: int) -> int:
         if ask("Fortfahren? [j/N] ").lower() not in ("j", "ja", "y", "yes"):
             say("Abgebrochen.")
             continue
-        run_batch(ctx, page, chosen, dry_run=False, keep_old=False, assume_yes=True, delay=delay)
+        run_batch(ctx, page, chosen, dry_run=False, keep_old=False, assume_yes=True, delay=delay,
+                  known_ids=known)
 
 
-def select_ads(page: Page, only: List[str], limit: Optional[int]) -> List[Dict[str, Any]]:
-    ads = list_ads(page)
+def filter_ads(ads: List[Dict[str, Any]], only: List[str], limit: Optional[int]) -> List[Dict[str, Any]]:
+    """Wählt aus der Anzeigenliste die zu bearbeitenden aus (ohne pausierte und reservierte)."""
     usable = []
     for a in ads:
         if a["paused"]:
@@ -895,6 +1111,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "Ohne Befehl läuft 'auto': einloggen, dann alle aktiven Anzeigen automatisch neu einstellen.")
     p.add_argument("--browser-path", help="Pfad zu Chrome/Brave/Edge (sonst automatische Suche; "
                                           "oder Umgebungsvariable KLEINANZEIGEN_BROWSER)")
+    p.add_argument("--ignore-block", action="store_true",
+                   help=f"Wartezeit nach einer Sperre durch Kleinanzeigen ({BLOCK_COOLDOWN_MIN} Min.) übergehen")
     sub = p.add_subparsers(dest="cmd")
     a = sub.add_parser("auto", help="Standard: einloggen, Countdown, dann alle aktiven Anzeigen neu einstellen")
     a.add_argument("--ad", action="append", default=[], help="nur diese Anzeigen-ID (mehrfach möglich)")
@@ -904,6 +1122,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--dry-run", action="store_true", help="nur Probelauf, nichts veröffentlichen oder löschen")
     a.add_argument("--keep-old", action="store_true", help="alte Anzeigen nicht löschen")
     a.add_argument("--delay", type=int, default=30, help="Sekunden Pause zwischen zwei Anzeigen (Standard 30)")
+    a.add_argument("--ignore-field", action="append", default=[], metavar="NAME",
+                   help="Formularfeld vom Vergleich ausnehmen (mehrfach möglich)")
     sub.add_parser("menu", help="interaktives Menü")
     sub.add_parser("login", help="Browser öffnen und einmalig einloggen")
     sub.add_parser("list", help="aktive Anzeigen auflisten")
@@ -916,6 +1136,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--keep-old", action="store_true", help="alte Anzeige nicht löschen")
     r.add_argument("--yes", action="store_true", help="nicht vor jeder Anzeige nachfragen")
     r.add_argument("--delay", type=int, default=30, help="Sekunden Pause zwischen zwei Anzeigen (Standard 30)")
+    r.add_argument("--ignore-field", action="append", default=[], metavar="NAME",
+                   help="Formularfeld vom Vergleich ausnehmen (mehrfach möglich)")
     return p
 
 
@@ -931,6 +1153,8 @@ def countdown(seconds: int) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
+    check_cooldown(args.ignore_block)  # vor dem Browserstart, damit nach einer Sperre keine Anfrage rausgeht
+    IGNORE_FIELDS.update(getattr(args, "ignore_field", None) or [])
     with sync_playwright() as pw:
         ctx = open_context(pw, headless=False, browser_path=args.browser_path)
         try:
@@ -941,7 +1165,8 @@ def run(args: argparse.Namespace) -> int:
                 return interactive_menu(ctx, page, delay=30)
             if args.cmd == "auto":
                 say("Eingeloggt. Es geht jetzt automatisch weiter.")
-                ads = select_ads(page, args.ad, args.limit)
+                all_ads = list_ads(page, reuse_current=True)
+                ads = filter_ads(all_ads, args.ad, args.limit)
                 if not ads:
                     say("Keine aktiven Anzeigen gefunden. Nichts zu tun.")
                     return 0
@@ -955,16 +1180,17 @@ def run(args: argparse.Namespace) -> int:
                 say("(Von jeder Anzeige wird vorher ein Backup in ./backup angelegt.)")
                 countdown(args.wait)
                 return run_batch(ctx, page, ads, dry_run=args.dry_run, keep_old=args.keep_old,
-                                 assume_yes=True, delay=args.delay)
+                                 assume_yes=True, delay=args.delay, known_ids={a["id"] for a in all_ads})
             if args.cmd == "login":
                 say("Eingeloggt. Du kannst das Fenster jetzt schließen und das Script normal starten.")
                 return 0
             if args.cmd == "list":
-                for a in list_ads(page):
+                for a in list_ads(page, reuse_current=True):
                     flag = " [pausiert]" if a["paused"] else " [reserviert]" if a["reserved"] else ""
                     say(f"{a['id']}  {a['title']}{flag}")
                 return 0
-            ads = select_ads(page, args.ad, getattr(args, "limit", None))
+            all_ads = list_ads(page, reuse_current=True)
+            ads = filter_ads(all_ads, args.ad, getattr(args, "limit", None))
             if not ads:
                 say("Keine passenden aktiven Anzeigen gefunden.")
                 return 0
@@ -974,7 +1200,7 @@ def run(args: argparse.Namespace) -> int:
                     say(f"  -> {backup_ad(ctx, scrape_ad(page, a['id']))}")
                 return 0
             return run_batch(ctx, page, ads, dry_run=args.dry_run, keep_old=args.keep_old,
-                             assume_yes=args.yes, delay=args.delay)
+                             assume_yes=args.yes, delay=args.delay, known_ids={a["id"] for a in all_ads})
         finally:
             try:
                 ctx.close()
@@ -998,6 +1224,20 @@ def main() -> int:
     except KeyboardInterrupt:
         say("\nAbgebrochen.")
         return 130
+    except BlockedError as exc:
+        try:
+            BLOCK_FILE.write_text(datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+            log_event({"event": "blocked", "detail": str(exc)})
+        except OSError:
+            pass
+        say(f"\nSTOPP: {exc}")
+        say("Das Script sendet jetzt nichts mehr. Bitte ca. "
+            f"{BLOCK_COOLDOWN_MIN // 60} Stunden warten und kleinanzeigen.de zwischendurch im normalen "
+            "Browser öffnen. Erst wenn das wieder normal geht, neu starten. Mehr Infos: "
+            "themen.kleinanzeigen.de/ip-eingeschraenkt")
+        say("Falls gerade eine Anzeige veröffentlicht wurde: 'Meine Anzeigen' prüfen (evtl. Duplikat, "
+            "die alte Anzeige wurde in diesem Fall nicht gelöscht).")
+        return 2
     except ReinsertError as exc:
         say(f"\nFEHLER: {exc}")
         return 1

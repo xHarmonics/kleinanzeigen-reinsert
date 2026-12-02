@@ -11,3 +11,4 @@ screenshots/
 
 # Claude Code
 .claude/
+.blocked
