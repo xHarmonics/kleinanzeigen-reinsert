@@ -479,13 +479,38 @@ def click_label_or_check_in(dlg, selector: str) -> None:
 
 
 def set_shipping_options(page: Page, ids: List[str]) -> None:
+    """Zweistufiger Dialog: 1) Paketgröße (Radio), 2) Versandmethoden (Checkboxen, Wert = Versand-ID)."""
     page.locator("#ad-shipping-options").click()
     dlg = page.locator("dialog[open]").first
     dlg.wait_for()
-    for sid in ids:
-        if dlg.locator(f'input[value="{attr_sel(sid)}"]').count() == 0:
-            raise ReinsertError(f"Versandoption '{sid}' im Dialog nicht gefunden.")
-        click_label_or_check_in(dlg, f'input[value="{attr_sel(sid)}"]')
+    pause()
+    wanted = set(ids)
+
+    def box_values() -> List[str]:
+        return [b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all()]
+
+    if dlg.locator('input[type="checkbox"]').count() == 0:
+        # Schritt 1: die Paketgröße finden, deren Methodenliste alle gewünschten IDs enthält
+        sizes = [r.get_attribute("value") for r in dlg.locator('input[type="radio"]').all()]
+        found = False
+        for size in sizes:
+            click_label_or_check_in(dlg, f'input[type="radio"][value="{attr_sel(size or "")}"]')
+            dlg.get_by_role("button", name=re.compile(r"^Weiter$")).click()
+            pause()
+            if wanted <= set(box_values()):
+                found = True
+                break
+            dlg.get_by_role("button", name=re.compile(r"^Zurück$")).click()
+            pause()
+        if not found:
+            raise ReinsertError(f"Keine Paketgröße mit den Versandoptionen {sorted(wanted)} gefunden.")
+
+    # Schritt 2: genau die gewünschten Methoden an-, alle anderen abwählen
+    for box in dlg.locator('input[type="checkbox"]').all():
+        value = box.get_attribute("value") or ""
+        if box.is_checked() != (value in wanted):
+            click_label_or_check_in(dlg, f'input[type="checkbox"][value="{attr_sel(value)}"]')
+            pause(0.3, 0.6)
     confirm_dialog(page, dlg)
 
 
@@ -522,8 +547,10 @@ def fill_new_ad(page: Page, ad: Dict[str, Any], image_files: List[str]) -> None:
     if ad["shippingOptions"]:
         set_shipping_options(page, ad["shippingOptions"])
 
-    if ad["buyNow"] == "true" and page.locator("#ad-buy-now-true").count():
-        click_label_or_check(page, "#ad-buy-now-true")
+    # "Direkt kaufen" ist im neuen Formular standardmäßig an: immer ausdrücklich auf den Originalwert setzen.
+    buy_now = ad["buyNow"] or "false"
+    if page.locator(f"#ad-buy-now-{buy_now}").count():
+        click_label_or_check(page, f"#ad-buy-now-{buy_now}")
 
     # Ort & Kontakt sind aus dem Account vorbelegt; nur bei Abweichung ändern.
     if ad["zipCode"] and page.locator("#ad-zip-code").input_value() != ad["zipCode"]:
@@ -560,8 +587,7 @@ def diff_forms(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     cmp("Preis", old["priceAmount"], new["priceAmount"])
     cmp("Versandoptionen", sorted(old["shippingOptions"]), sorted(new["shippingOptions"]))
     cmp("Ort-ID", old["locationId"], new["locationId"])
-    if old["buyNow"] == "true":
-        cmp("Direkt kaufen", old["buyNow"], new["buyNow"])
+    cmp("Direkt kaufen", old["buyNow"] or "false", new["buyNow"] or "false")
     new_attrs = {a["key"]: a["value"] for a in new["attributes"]}
     for a in old["attributes"]:
         if a["value"] != "":
