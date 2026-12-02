@@ -38,7 +38,7 @@ hast. **Die genaue Anleitung für Windows, macOS und Linux steht unten unter
 Hier auf GitHub auf den grünen Knopf **„Code" → „Download ZIP"** klicken und die ZIP-Datei in einen
 beliebigen Ordner entpacken. (Wer Git kennt: `git clone` geht natürlich auch.)
 
-### 3. Starten
+### 3. Datei öffnen, fertig
 
 | System | So startest du |
 |---|---|
@@ -46,41 +46,35 @@ beliebigen Ordner entpacken. (Wer Git kennt: `git clone` geht natürlich auch.)
 | **macOS** | Doppelklick auf **`start.command`**. Beim ersten Mal ggf. Rechtsklick → „Öffnen" → „Öffnen" bestätigen. |
 | **Linux** | Im Terminal im Ordner: `./start.sh` |
 
-Beim allerersten Start richtet sich das Programm selbst ein (ca. 1 Minute, Internet nötig). Danach
-startet es sofort.
+**Ab jetzt läuft alles von selbst:**
 
-### 4. Einloggen (nur beim ersten Mal)
+1. **Einrichtung (nur beim allerersten Start):** Das Programm richtet sich selbst ein (ca. 1 Minute,
+   Internet nötig).
+2. **Einloggen:** Es öffnet sich ein Browserfenster. Bist du noch nicht eingeloggt, **logge dich dort
+   ganz normal ein** (ggf. erst das Cookie-Banner wegklicken). Dein Passwort tippst du nur dort ein, das
+   Programm sieht und speichert es nicht. Das Programm wartet bis zu 10 Minuten und **macht danach
+   automatisch weiter**. Beim nächsten Start bist du schon eingeloggt.
+3. **Countdown:** Das Programm zeigt, welche Anzeigen es neu einstellen wird, und zählt **15 Sekunden**
+   herunter. Wer das nicht möchte, bricht jetzt mit **Strg+C** ab oder schließt das Fenster. Es ist dann
+   nichts passiert.
+4. **Neu einstellen:** Alle aktiven Anzeigen werden nacheinander neu eingestellt, die alten jeweils
+   danach gelöscht. Pro Anzeige dauert das etwa 2 bis 3 Minuten. Am Ende steht im Terminal
+   „Fertig: … erfolgreich".
 
-Es öffnet sich ein Browserfenster mit der Kleinanzeigen-Anmeldung. **Logge dich dort ganz normal ein**
-(ggf. erst das Cookie-Banner wegklicken). Dein Passwort tippst du nur dort ein, das Programm sieht und
-speichert es nicht. Das Fenster dann **offen lassen**: Das Programm arbeitet darin.
+**Lass das Browserfenster offen und klicke währenddessen nicht darin herum.** Du kannst das Fenster
+einfach in den Hintergrund legen.
 
-Beim nächsten Start bist du automatisch eingeloggt.
+#### Lieber erst vorsichtig ausprobieren?
 
-### 5. Das Menü benutzen
+Ein **Probelauf** füllt alles aus und vergleicht es mit deinem Original, veröffentlicht aber **nichts**
+und löscht nichts. Das geht ohne Doppelklick, im Terminal im Programmordner:
 
-Im Terminal-Fenster erscheint dieses Menü:
-
+```bash
+./start.sh auto --dry-run        # Windows: start.bat auto --dry-run
 ```
-==============================================
- Kleinanzeigen neu einstellen
-==============================================
-  1  Meine aktiven Anzeigen anzeigen
-  2  Anzeigen sichern (Text + Bilder, ändert nichts)
-  3  Probelauf (alles ausfüllen und prüfen, NICHTS veröffentlichen)
-  4  Anzeigen neu einstellen (alte Anzeige wird danach gelöscht)
-  0  Beenden
-```
 
-**Empfohlener Ablauf:**
-
-1. **3 – Probelauf** mit einer Anzeige. Das Programm füllt das neue Formular komplett aus und
-   vergleicht es mit deinem Original. Es wird **nichts veröffentlicht**.
-2. **4 – Neu einstellen.** Nummern der Anzeigen eingeben (z. B. `1,3`) oder einfach Enter für alle,
-   mit `j` bestätigen. Fertig.
-
-Pro Anzeige dauert das etwa 2 bis 3 Minuten. **Das Browserfenster nicht schließen und nicht darin
-herumklicken**, bis „Fertig" im Terminal steht.
+Mehr Kontrolle (einzelne Anzeigen auswählen, nur sichern …) bietet das **Menü**: `./start.sh menu`
+(Windows: `start.bat menu`). Alle Befehle stehen im [Cheat Sheet](#cheat-sheet).
 
 ---
 
@@ -262,23 +256,62 @@ Anzeige dann selbst unter „Meine Anzeigen".
 
 ---
 
-## Für Fortgeschrittene: Befehle
+## Cheat Sheet
 
-Statt des Menüs lassen sich alle Schritte per Kommandozeile steuern, z. B. für Skripte. Unter Windows
-`start.bat`, sonst `./start.sh` davorschreiben:
+Startdatei: **Windows** `start.bat`, **macOS/Linux** `./start.sh` (macOS auch `start.command`). Die
+Beispiele nutzen `./start.sh`, unter Windows einfach `start.bat` schreiben.
+
+### Befehle
+
+| Aufruf | Was passiert | Ändert etwas? |
+|---|---|---|
+| *nur Datei öffnen* = `auto` | Login → Liste → 15 s Countdown → **alle** aktiven Anzeigen neu einstellen | **ja** |
+| `auto --dry-run` | wie `auto`, aber nur Probelauf | nein (evtl. ein Entwurf) |
+| `menu` | interaktives Menü (auswählen, sichern, Probelauf, neu einstellen) | je nach Auswahl |
+| `login` | nur einloggen | nein |
+| `list` | aktive Anzeigen mit ID anzeigen | nein |
+| `backup` | Text und Bilder nach `backup/` sichern | nein (nur lokale Dateien) |
+| `reinsert` | neu einstellen, **fragt vor jeder Anzeige** nach | **ja** |
+
+### Optionen
+
+| Option | Gilt für | Wirkung | Standard |
+|---|---|---|---|
+| `--ad ID` | `auto`, `backup`, `reinsert` | nur diese Anzeige (mehrfach möglich: `--ad 1 --ad 2`) | alle aktiven |
+| `--limit N` | `auto`, `reinsert` | höchstens N Anzeigen | keine Grenze |
+| `--dry-run` | `auto`, `reinsert` | Probelauf, nichts wird veröffentlicht oder gelöscht | aus |
+| `--keep-old` | `auto`, `reinsert` | alte Anzeige **nicht** löschen | aus |
+| `--wait N` | `auto` | Countdown in Sekunden vor dem Start, `0` = sofort | 15 |
+| `--delay N` | `auto`, `reinsert` | Pause in Sekunden zwischen zwei Anzeigen (plus 0 bis 10 s zufällig) | 30 |
+| `--yes` | `reinsert` | nicht vor jeder Anzeige nachfragen | fragt nach |
+| `--browser-path PFAD` | alle (**vor** dem Befehl) | bestimmten Browser verwenden; alternativ Umgebungsvariable `KLEINANZEIGEN_BROWSER` | automatisch |
+| `-h`, `--help` | alle | Hilfe anzeigen | |
+
+### Häufige Aufrufe
 
 ```bash
-./start.sh list                       # aktive Anzeigen mit ID anzeigen
-./start.sh backup                     # alle Anzeigen sichern (ändert nichts)
-./start.sh reinsert --dry-run         # Probelauf für alle Anzeigen
-./start.sh reinsert                   # neu einstellen (fragt vor jeder Anzeige nach)
-./start.sh reinsert --ad 1234567890   # nur diese Anzeige (--ad mehrfach möglich)
-./start.sh reinsert --limit 3 --yes   # höchstens 3 Anzeigen, ohne Rückfrage
-./start.sh reinsert --keep-old        # alte Anzeige NICHT löschen
-./start.sh reinsert --delay 60        # 60 s Pause zwischen den Anzeigen
-./start.sh login                      # nur einloggen
+./start.sh                          # Standard: einloggen, dann alles automatisch
+./start.sh auto --dry-run           # erst nur ausprobieren, nichts wird verändert
+./start.sh list                     # IDs und Titel ansehen
+./start.sh auto --ad 1234567890     # nur diese eine Anzeige
+./start.sh auto --wait 0            # ohne Countdown sofort starten
+./start.sh auto --keep-old          # neu einstellen, alte Anzeigen behalten
+./start.sh auto --limit 3 --delay 60
+./start.sh backup                   # nur sichern
+./start.sh menu                     # Menü
+./start.sh reinsert --ad 1234567890 --yes
 ./start.sh --browser-path "/Pfad/zum/Browser" list
 ```
+
+Direkt mit Python (nach der Einrichtung, ohne Startdatei): `.venv/bin/python kleinanzeigen_reinsert.py <Befehl>`,
+unter Windows `.venv\Scripts\python kleinanzeigen_reinsert.py <Befehl>`.
+
+### Ergebnisse und Rückgabewerte
+
+- **Backups:** `backup/<Anzeigen-ID>-<Datum>/` mit `ad.json` und `images/`
+- **Protokoll:** `reinsert-log.jsonl` (Ereignisse `published`, `deleted`, `error`), **Screenshots** bei
+  Fehlern in `screenshots/`
+- **Rückgabewert** (für eigene Skripte): `0` = alles gut, `1` = mindestens ein Fehler, `130` = per Strg+C abgebrochen
 
 ## Dateien und Datenschutz
 

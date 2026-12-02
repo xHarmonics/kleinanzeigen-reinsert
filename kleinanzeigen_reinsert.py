@@ -193,8 +193,9 @@ def ensure_logged_in(page: Page, wait_minutes: int = 10) -> None:
         else:
             stable_since = None
             if not announced and time.time() > deadline - wait_minutes * 60 + 8:
-                say("Nicht eingeloggt oder Bot-Check aktiv. Bitte im Browserfenster einloggen bzw. "
-                    f"bestätigen (ich warte bis zu {wait_minutes} Minuten) ...")
+                say("Bitte logge dich jetzt im geöffneten Browserfenster bei Kleinanzeigen ein "
+                    "(bzw. bestätige dort den Bot-Check). Danach geht es hier automatisch weiter. "
+                    f"Ich warte bis zu {wait_minutes} Minuten ...")
                 announced = True
         time.sleep(1)
     raise ReinsertError("Login nicht erkannt (Zeitlimit).")
@@ -891,10 +892,19 @@ def select_ads(page: Page, only: List[str], limit: Optional[int]) -> List[Dict[s
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Kleinanzeigen-Anzeigen neu einstellen, damit sie wieder oben stehen. "
-                    "Ohne Befehl startet ein Menü.")
+                    "Ohne Befehl läuft 'auto': einloggen, dann alle aktiven Anzeigen automatisch neu einstellen.")
     p.add_argument("--browser-path", help="Pfad zu Chrome/Brave/Edge (sonst automatische Suche; "
                                           "oder Umgebungsvariable KLEINANZEIGEN_BROWSER)")
     sub = p.add_subparsers(dest="cmd")
+    a = sub.add_parser("auto", help="Standard: einloggen, Countdown, dann alle aktiven Anzeigen neu einstellen")
+    a.add_argument("--ad", action="append", default=[], help="nur diese Anzeigen-ID (mehrfach möglich)")
+    a.add_argument("--limit", type=int, help="maximal so viele Anzeigen")
+    a.add_argument("--wait", type=int, default=15,
+                   help="Sekunden Countdown vor dem Start zum Abbrechen (Standard 15, 0 = sofort)")
+    a.add_argument("--dry-run", action="store_true", help="nur Probelauf, nichts veröffentlichen oder löschen")
+    a.add_argument("--keep-old", action="store_true", help="alte Anzeigen nicht löschen")
+    a.add_argument("--delay", type=int, default=30, help="Sekunden Pause zwischen zwei Anzeigen (Standard 30)")
+    sub.add_parser("menu", help="interaktives Menü")
     sub.add_parser("login", help="Browser öffnen und einmalig einloggen")
     sub.add_parser("list", help="aktive Anzeigen auflisten")
     b = sub.add_parser("backup", help="Anzeigen lokal sichern (ändert nichts)")
@@ -909,15 +919,43 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def countdown(seconds: int) -> None:
+    """Gibt dem Nutzer Zeit zum Abbrechen (Strg+C oder Fenster schließen), bevor etwas verändert wird."""
+    if seconds <= 0:
+        return
+    say(f"\nStart in {seconds} Sekunden. Zum Abbrechen: Strg+C drücken oder dieses Fenster schließen.")
+    for left in range(seconds, 0, -1):
+        print(f"\r  noch {left:>2} Sekunden ...   ", end="", flush=True)
+        time.sleep(1)
+    print("\r" + " " * 30 + "\r", end="", flush=True)
+
+
 def run(args: argparse.Namespace) -> int:
     with sync_playwright() as pw:
         ctx = open_context(pw, headless=False, browser_path=args.browser_path)
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             ensure_logged_in(page)
-            if args.cmd is None:
+            if args.cmd == "menu":
                 say("Eingeloggt.")
                 return interactive_menu(ctx, page, delay=30)
+            if args.cmd == "auto":
+                say("Eingeloggt. Es geht jetzt automatisch weiter.")
+                ads = select_ads(page, args.ad, args.limit)
+                if not ads:
+                    say("Keine aktiven Anzeigen gefunden. Nichts zu tun.")
+                    return 0
+                if args.dry_run:
+                    say("\nPROBELAUF für diese Anzeigen (es wird nichts veröffentlicht oder gelöscht):")
+                else:
+                    say("\nDiese Anzeigen werden NEU EINGESTELLT" +
+                        ("." if args.keep_old else " und die alten danach GELÖSCHT."))
+                for a in ads:
+                    say(f"  - {a['title']}")
+                say("(Von jeder Anzeige wird vorher ein Backup in ./backup angelegt.)")
+                countdown(args.wait)
+                return run_batch(ctx, page, ads, dry_run=args.dry_run, keep_old=args.keep_old,
+                                 assume_yes=True, delay=args.delay)
             if args.cmd == "login":
                 say("Eingeloggt. Du kannst das Fenster jetzt schließen und das Script normal starten.")
                 return 0
@@ -950,7 +988,11 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
-    args = build_parser().parse_args()
+    parser = build_parser()
+    argv = sys.argv[1:]
+    args = parser.parse_args(argv)
+    if args.cmd is None:  # kein Befehl angegeben -> Standardmodus 'auto' mit seinen Vorgabewerten
+        args = parser.parse_args(argv + ["auto"])
     try:
         return run(args)
     except KeyboardInterrupt:
