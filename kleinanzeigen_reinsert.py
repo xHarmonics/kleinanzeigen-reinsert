@@ -26,6 +26,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
+from playwright.sync_api import Error as PWError
 from playwright.sync_api import TimeoutError as PWTimeout
 
 BASE = "https://www.kleinanzeigen.de"
@@ -51,7 +53,14 @@ IMAGE_RULE = "$_59.JPG"
 
 
 class ReinsertError(RuntimeError):
-    """Fehler, bei dem die alte Anzeige NICHT gelöscht werden darf."""
+    """Fehler, bei dem die alte Anzeige NICHT gelöscht wird.
+
+    old_untouched=False heißt: Es gibt evtl. eine doppelte Anzeige, der Nutzer muss nachsehen.
+    """
+
+    def __init__(self, message: str, old_untouched: bool = True) -> None:
+        super().__init__(message)
+        self.old_untouched = old_untouched
 
 
 # --------------------------------------------------------------------------
@@ -117,6 +126,13 @@ def find_browser() -> Optional[str]:
     return None
 
 
+def chromium_installed(pw) -> bool:
+    try:
+        return Path(pw.chromium.executable_path).exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def open_context(pw, headless: bool, browser_path: Optional[str]) -> BrowserContext:
     PROFILE_DIR.mkdir(exist_ok=True)
     exe = browser_path or find_browser()
@@ -133,8 +149,13 @@ def open_context(pw, headless: bool, browser_path: Optional[str]) -> BrowserCont
         kwargs["executable_path"] = exe
         say(f"Browser: {exe}")
     else:
-        say("Kein Chrome/Brave/Edge gefunden, nutze Playwright-Chromium "
-            "(einmalig installieren mit: playwright install chromium)")
+        say("Es wurde kein Chrome, Brave oder Edge gefunden.")
+        if not chromium_installed(pw):
+            say("Das Script kann stattdessen einmalig einen eigenen Browser (Chromium, ca. 150 MB) laden.")
+            if sys.stdin.isatty() and input("Jetzt herunterladen? [J/n] ").strip().lower() in ("n", "nein"):
+                raise ReinsertError("Ohne Browser kann das Script nicht arbeiten. Installiere Chrome, Brave "
+                                    "oder Edge und starte neu.")
+            subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
     ctx = pw.chromium.launch_persistent_context(**kwargs)
     ctx.set_default_timeout(20_000)
     return ctx
@@ -662,7 +683,8 @@ def delete_ad(page: Page, ad_id: str) -> None:
 # Ablauf pro Anzeige
 # --------------------------------------------------------------------------
 def reinsert_one(ctx: BrowserContext, page: Page, ad_id: str, *, dry_run: bool,
-                 keep_old: bool, assume_yes: bool) -> None:
+                 keep_old: bool, assume_yes: bool) -> bool:
+    """True = erledigt (bzw. Probelauf fertig), False = übersprungen."""
     say(f"\n=== Anzeige {ad_id} ===")
     ad = scrape_ad(page, ad_id)
     say(f"  Titel: {ad['title']}")
@@ -682,38 +704,175 @@ def reinsert_one(ctx: BrowserContext, page: Page, ad_id: str, *, dry_run: bool,
 
     if dry_run:
         screenshot(page, "dry-run-fertig")
-        say("  DRY-RUN: nicht abgeschickt. (Hochgeladene Bilder/Entwurf können als Entwurf bei Kleinanzeigen liegen.)")
-        return
+        say("  PROBELAUF: nicht abgeschickt. (Bei Kleinanzeigen kann ein Entwurf mit den Bildern übrig bleiben.)")
+        return True
 
     if not assume_yes:
         answer = input(f"  '{ad['title']}' jetzt neu einstellen"
                        f"{'' if keep_old else ' und alte Anzeige löschen'}? [j/N] ").strip().lower()
         if answer not in ("j", "ja", "y", "yes"):
             say("  Übersprungen.")
-            return
+            return False
 
     new_id = submit_new_ad(page)
-    ads_after = list_ads(page)
-    created = [a for a in ads_after if a["id"] not in ids_before]
-    if new_id is None and len(created) == 1:
-        new_id = created[0]["id"]
-    if not created or (new_id and new_id not in {a["id"] for a in ads_after}):
-        raise ReinsertError("Neue Anzeige taucht nicht in 'Meine Anzeigen' auf; alte Anzeige bleibt bestehen. "
-                            "Bitte manuell prüfen.")
+    try:
+        ads_after = list_ads(page)
+        created = [a for a in ads_after if a["id"] not in ids_before]
+        if new_id is None and len(created) == 1:
+            new_id = created[0]["id"]
+        if not created or (new_id and new_id not in {a["id"] for a in ads_after}):
+            raise ReinsertError("Neue Anzeige taucht nicht in 'Meine Anzeigen' auf. Die alte Anzeige wurde "
+                                "nicht gelöscht. Bitte 'Meine Anzeigen' prüfen (evtl. Duplikat).", False)
+    except ReinsertError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ReinsertError(f"Fehler nach dem Absenden: {exc}. Die neue Anzeige ist evtl. online, die alte wurde "
+                            "nicht gelöscht.", False)
     say(f"  Neue Anzeige online: {new_id or created[0]['id']}")
     log_event({"event": "published", "old": ad_id, "new": new_id or created[0]["id"], "title": ad["title"]})
 
     if keep_old:
         say("  Alte Anzeige bleibt bestehen (--keep-old).")
-        return
-    delete_ad(page, ad_id)
+        return True
+    try:
+        delete_ad(page, ad_id)
+    except Exception as exc:  # noqa: BLE001
+        raise ReinsertError(f"Die neue Anzeige ist online, aber die alte (ID {ad_id}) konnte nicht gelöscht "
+                            f"werden: {exc} Bitte die alte Anzeige selbst löschen.", False)
     say(f"  Alte Anzeige {ad_id} gelöscht.")
     log_event({"event": "deleted", "old": ad_id})
+    return True
 
 
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+def describe_error(page: Page, exc: Exception) -> ReinsertError:
+    """Macht aus unerwarteten Playwright-Fehlern eine verständliche Meldung mit Screenshot."""
+    if isinstance(exc, ReinsertError):
+        return exc
+    shot = screenshot(page, "fehler")
+    dialog = ""
+    try:
+        dialog = page.evaluate(
+            "() => [...document.querySelectorAll('dialog[open]')]"
+            ".map(d => d.innerText.replace(/\\s+/g,' ').slice(0,400)).join(' | ')")
+    except Exception:  # noqa: BLE001
+        pass
+    first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
+    return ReinsertError(f"{first_line} (Screenshot: {shot})" + (f" Offener Dialog: {dialog}" if dialog else ""))
+
+
+def run_batch(ctx: BrowserContext, page: Page, ads: List[Dict[str, Any]], *, dry_run: bool,
+              keep_old: bool, assume_yes: bool, delay: int) -> int:
+    ok = failed = skipped = 0
+    for i, a in enumerate(ads):
+        try:
+            if reinsert_one(ctx, page, a["id"], dry_run=dry_run, keep_old=keep_old, assume_yes=assume_yes):
+                ok += 1
+            else:
+                skipped += 1
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001  (ReinsertError + unerwartete Playwright-Fehler)
+            if "has been closed" in str(exc) or "Target closed" in str(exc):
+                raise
+            err = describe_error(page, exc)
+            failed += 1
+            say(f"  FEHLER: {err}")
+            say("  " + ("Die alte Anzeige wurde nicht angetastet." if err.old_untouched
+                        else "Bitte 'Meine Anzeigen' im Browser prüfen."))
+            log_event({"event": "error", "old": a["id"], "error": str(err)})
+        if i < len(ads) - 1 and not dry_run:
+            wait = delay + random.uniform(0, 10)
+            say(f"  Kurze Pause ({int(wait)} s) vor der nächsten Anzeige ...")
+            time.sleep(wait)
+    say(f"\nFertig: {ok} erfolgreich, {failed} mit Fehler, {skipped} übersprungen.")
+    return 1 if failed else 0
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return "0"
+
+
+def choose_ads(ads: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Zeigt nummerierte Liste und lässt auswählen. Gibt [] zurück, wenn nichts gewählt wurde."""
+    usable = [a for a in ads if not a["paused"] and not a["reserved"]]
+    for a in ads:
+        if a["paused"] or a["reserved"]:
+            say(f"   -  {a['title']}  ({'pausiert' if a['paused'] else 'reserviert'}, wird übersprungen)")
+    for n, a in enumerate(usable, start=1):
+        say(f"  {n:>2}  {a['title']}")
+    if not usable:
+        say("Keine aktiven Anzeigen gefunden.")
+        return []
+    while True:
+        answer = ask("\nWelche Anzeigen? Nummern mit Komma (z. B. 1,3), Enter = alle, 0 = zurück: ")
+        if answer == "":
+            return usable
+        if answer == "0":
+            return []
+        try:
+            picks = sorted({int(x) for x in re.split(r"[,\s]+", answer) if x})
+            if picks and all(1 <= n <= len(usable) for n in picks):
+                return [usable[n - 1] for n in picks]
+        except ValueError:
+            pass
+        say("Ungültige Eingabe.")
+
+
+MENU = """
+==============================================
+ Kleinanzeigen neu einstellen
+==============================================
+  1  Meine aktiven Anzeigen anzeigen
+  2  Anzeigen sichern (Text + Bilder, ändert nichts)
+  3  Probelauf (alles ausfüllen und prüfen, NICHTS veröffentlichen)
+  4  Anzeigen neu einstellen (alte Anzeige wird danach gelöscht)
+  0  Beenden
+"""
+
+
+def interactive_menu(ctx: BrowserContext, page: Page, delay: int) -> int:
+    while True:
+        say(MENU)
+        choice = ask("Deine Wahl: ")
+        if choice == "0":
+            return 0
+        if choice not in ("1", "2", "3", "4"):
+            say("Bitte 0, 1, 2, 3 oder 4 eingeben.")
+            continue
+        say("\nLese Anzeigen ...")
+        ads = list_ads(page)
+        if choice == "1":
+            for a in ads:
+                flag = "  [pausiert]" if a["paused"] else "  [reserviert]" if a["reserved"] else ""
+                say(f"  {a['title']}{flag}")
+            continue
+        chosen = choose_ads(ads)
+        if not chosen:
+            continue
+        if choice == "2":
+            for a in chosen:
+                say(f"Sichere: {a['title']}")
+                say(f"  -> {backup_ad(ctx, scrape_ad(page, a['id']))}")
+            continue
+        if choice == "3":
+            run_batch(ctx, page, chosen, dry_run=True, keep_old=False, assume_yes=True, delay=delay)
+            continue
+        say("\nDiese Anzeigen werden NEU EINGESTELLT und die alten danach GELÖSCHT:")
+        for a in chosen:
+            say(f"  - {a['title']}")
+        say("(Vorher wird von jeder Anzeige ein Backup in ./backup angelegt.)")
+        if ask("Fortfahren? [j/N] ").lower() not in ("j", "ja", "y", "yes"):
+            say("Abgebrochen.")
+            continue
+        run_batch(ctx, page, chosen, dry_run=False, keep_old=False, assume_yes=True, delay=delay)
+
+
 def select_ads(page: Page, only: List[str], limit: Optional[int]) -> List[Dict[str, Any]]:
     ads = list_ads(page)
     usable = []
@@ -729,11 +888,13 @@ def select_ads(page: Page, only: List[str], limit: Optional[int]) -> List[Dict[s
     return usable[:limit] if limit else usable
 
 
-def main() -> int:
-    p = argparse.ArgumentParser(description="Kleinanzeigen-Anzeigen neu einstellen, damit sie wieder oben stehen.")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Kleinanzeigen-Anzeigen neu einstellen, damit sie wieder oben stehen. "
+                    "Ohne Befehl startet ein Menü.")
     p.add_argument("--browser-path", help="Pfad zu Chrome/Brave/Edge (sonst automatische Suche; "
                                           "oder Umgebungsvariable KLEINANZEIGEN_BROWSER)")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")
     sub.add_parser("login", help="Browser öffnen und einmalig einloggen")
     sub.add_parser("list", help="aktive Anzeigen auflisten")
     b = sub.add_parser("backup", help="Anzeigen lokal sichern (ändert nichts)")
@@ -745,15 +906,20 @@ def main() -> int:
     r.add_argument("--keep-old", action="store_true", help="alte Anzeige nicht löschen")
     r.add_argument("--yes", action="store_true", help="nicht vor jeder Anzeige nachfragen")
     r.add_argument("--delay", type=int, default=30, help="Sekunden Pause zwischen zwei Anzeigen (Standard 30)")
-    args = p.parse_args()
+    return p
 
+
+def run(args: argparse.Namespace) -> int:
     with sync_playwright() as pw:
         ctx = open_context(pw, headless=False, browser_path=args.browser_path)
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             ensure_logged_in(page)
+            if args.cmd is None:
+                say("Eingeloggt.")
+                return interactive_menu(ctx, page, delay=30)
             if args.cmd == "login":
-                say("Eingeloggt. Du kannst jetzt `list`, `backup` oder `reinsert` nutzen.")
+                say("Eingeloggt. Du kannst das Fenster jetzt schließen und das Script normal starten.")
                 return 0
             if args.cmd == "list":
                 for a in list_ads(page):
@@ -769,33 +935,40 @@ def main() -> int:
                     say(f"Sichere {a['id']} {a['title']}")
                     say(f"  -> {backup_ad(ctx, scrape_ad(page, a['id']))}")
                 return 0
-            failures = 0
-            for i, a in enumerate(ads):
-                try:
-                    reinsert_one(ctx, page, a["id"], dry_run=args.dry_run, keep_old=args.keep_old,
-                                 assume_yes=args.yes)
-                except Exception as exc:  # noqa: BLE001  (ReinsertError + unerwartete Playwright-Fehler)
-                    if not isinstance(exc, ReinsertError):
-                        shot = screenshot(page, "fehler")
-                        dialog = ""
-                        try:
-                            dialog = page.evaluate(
-                                "() => [...document.querySelectorAll('dialog[open]')]"
-                                ".map(d => d.innerText.replace(/\\s+/g,' ').slice(0,400)).join(' | ')")
-                        except Exception:  # noqa: BLE001
-                            pass
-                        first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
-                        exc = ReinsertError(f"{first_line} (Screenshot: {shot})"
-                                            + (f" Offener Dialog: {dialog}" if dialog else ""))
-                    failures += 1
-                    say(f"  FEHLER: {exc}\n  Die alte Anzeige {a['id']} wurde NICHT verändert/gelöscht "
-                        f"(sofern oben nicht anders gemeldet).")
-                    log_event({"event": "error", "old": a["id"], "error": str(exc)})
-                if i < len(ads) - 1 and not args.dry_run:
-                    time.sleep(args.delay + random.uniform(0, 10))
-            return 1 if failures else 0
+            return run_batch(ctx, page, ads, dry_run=args.dry_run, keep_old=args.keep_old,
+                             assume_yes=args.yes, delay=args.delay)
         finally:
-            ctx.close()
+            try:
+                ctx.close()
+            except Exception:  # noqa: BLE001  (Browser evtl. schon vom Nutzer geschlossen)
+                pass
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # Umlaute auch in der Windows-Konsole
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+    args = build_parser().parse_args()
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        say("\nAbgebrochen.")
+        return 130
+    except ReinsertError as exc:
+        say(f"\nFEHLER: {exc}")
+        return 1
+    except PWError as exc:
+        text = str(exc)
+        if "has been closed" in text or "Target closed" in text or "closed while reading" in text:
+            say("\nDas Browserfenster wurde geschlossen. Bitte lass es offen, solange das Script läuft.")
+        elif "Executable doesn't exist" in text:
+            say("\nBrowser nicht gefunden. Installiere Chrome, Brave oder Edge, oder führe aus: "
+                "python -m playwright install chromium")
+        else:
+            say(f"\nFEHLER: {text.strip().splitlines()[0] if text.strip() else exc!r}")
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+# Windows-Batchdateien brauchen CRLF, Shell-Skripte brauchen LF
+*.bat text eol=crlf
+*.sh text eol=lf
+*.command text eol=lf
+*.py text eol=lf
