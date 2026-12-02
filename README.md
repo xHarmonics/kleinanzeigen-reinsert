@@ -23,8 +23,12 @@ für dich, auch für mehrere Anzeigen hintereinander.
 
 ### 1. Voraussetzungen
 
-- **Python 3.9 oder neuer.** Download: <https://www.python.org/downloads/>
-  - **Windows:** Beim Installieren unbedingt **„Add python.exe to PATH"** ankreuzen.
+Du brauchst nur zwei Dinge, die du wahrscheinlich schon hast oder in wenigen Minuten installiert
+hast. **Die genaue Anleitung für Windows, macOS und Linux steht unten unter
+[Installation im Detail](#installation-im-detail).**
+
+- **Python 3.9 oder neuer** (empfohlen: die aktuelle Version). Prüfen: siehe
+  [Installation im Detail](#installation-im-detail).
 - **Ein Browser:** Chrome, Brave oder Edge. Hast du keinen davon, bietet das Programm beim ersten
   Start an, einen eigenen Browser herunterzuladen (ca. 150 MB).
 - Ein Kleinanzeigen-Konto mit mindestens einer aktiven Anzeige.
@@ -77,6 +81,117 @@ Im Terminal-Fenster erscheint dieses Menü:
 
 Pro Anzeige dauert das etwa 2 bis 3 Minuten. **Das Browserfenster nicht schließen und nicht darin
 herumklicken**, bis „Fertig" im Terminal steht.
+
+---
+
+## Installation im Detail
+
+### Das wird benötigt
+
+| Was | Wofür | Anforderung |
+|---|---|---|
+| **Python** | führt das Programm aus | **mindestens Version 3.9**, empfohlen die aktuelle Version (3.12 oder neuer) |
+| **Browser** | wird vom Programm bedient | **Chrome, Brave, Edge oder Chromium** (Firefox und Safari werden nicht unterstützt). Fehlt einer, lädt das Programm auf Wunsch einen eigenen Chromium (ca. 150 MB). |
+| **Internet** | Einrichtung und Kleinanzeigen | beim ersten Start für die Einrichtung, danach nur für Kleinanzeigen |
+| **Bildschirm / Desktop** | das Browserfenster ist sichtbar und muss bedienbar sein | eine normale grafische Oberfläche (reiner Server ohne Desktop reicht nicht) |
+| *Git* | nur zum Herunterladen per `git clone` | **optional**, die ZIP-Datei genügt |
+
+Alles Weitere (eine eigene Python-Umgebung im Ordner `.venv` und das Python-Paket
+[Playwright](https://playwright.dev/python/)) installieren die Startdateien **automatisch**. Du musst
+dafür nichts von Hand eingeben. Es sind keine Administratorrechte für das Programm selbst nötig.
+
+Die Startdateien prüfen die Python-Version automatisch: Ist Python zu alt oder fehlt es, bekommst du
+eine verständliche Meldung.
+
+### Windows (10 und 11)
+
+1. **Python installieren.** Lade den Installer von <https://www.python.org/downloads/> und starte ihn.
+   Setze im ersten Fenster unten den Haken bei **„Add python.exe to PATH"** (wichtig!) und klicke auf
+   **„Install Now"**.
+   *Alternative:* In der Eingabeaufforderung `winget install Python.Python.3.12`.
+2. **Prüfen** (Eingabeaufforderung oder PowerShell öffnen):
+   ```
+   py --version
+   ```
+   Es muss `Python 3.9` oder höher erscheinen.
+3. **Browser:** **Microsoft Edge ist unter Windows schon installiert** und wird automatisch gefunden.
+   Du musst nichts weiter installieren. Chrome oder Brave gehen ebenso.
+4. ZIP entpacken und **`start.bat`** doppelklicken (siehe Schnellstart).
+
+> **Hinweis:** Öffnet sich beim Eingeben von `python` der **Microsoft Store**, ist das nur eine
+> Platzhalter-Verknüpfung von Windows. Installiere Python dann wie in Schritt 1 von python.org.
+> Unter Windows meldet SmartScreen beim ersten Start von `start.bat` evtl. „Der Computer wurde durch
+> Windows geschützt": **„Weitere Informationen" → „Trotzdem ausführen"**.
+
+### macOS
+
+1. **Prüfen, ob Python schon da ist.** Öffne das *Terminal* (Programme → Dienstprogramme → Terminal) und gib ein:
+   ```bash
+   python3 --version
+   ```
+   Zeigt es `Python 3.9` oder höher, bist du fertig. Beim ersten Aufruf bietet macOS evtl. an, die
+   „Command Line Tools" zu installieren, das passt ebenfalls (sie enthalten ein passendes Python).
+2. **Sonst Python installieren**, eine der beiden Möglichkeiten:
+   - Installer von <https://www.python.org/downloads/> (`.pkg` laden und durchklicken), oder
+   - mit [Homebrew](https://brew.sh): `brew install python`
+3. **Browser:** Installiere Chrome, Brave oder Edge, falls noch nicht vorhanden. **Safari geht nicht.**
+   Alternativ lädt das Programm auf Wunsch einen eigenen Chromium.
+4. **`start.command`** doppelklicken. Beim ersten Mal ggf. Rechtsklick → „Öffnen" → „Öffnen".
+   Meldet macOS „Zugriff verweigert", hat die Datei kein Ausführrecht. Dann im Terminal im
+   Programmordner `chmod +x start.command start.sh` eingeben und erneut starten.
+
+### Linux (Ubuntu, Debian, Mint, Fedora, Arch, openSUSE …)
+
+1. **Python 3.9+ und das Venv-Modul installieren** (die meisten Distributionen bringen Python 3 schon
+   mit, `python3 --version` zeigt es):
+
+   | Distribution | Befehl |
+   |---|---|
+   | Ubuntu, Debian, Linux Mint | `sudo apt update && sudo apt install python3 python3-venv` |
+   | Fedora | `sudo dnf install python3` |
+   | Arch, Manjaro | `sudo pacman -S python` |
+   | openSUSE | `sudo zypper install python3` |
+
+   > Das Paket **`python3-venv`** (bei Debian/Ubuntu separat) ist wichtig. Ohne es schlägt die
+   > automatische Einrichtung mit der Meldung fehl, dass die Python-Umgebung nicht erstellt werden konnte.
+2. **Browser installieren**, falls keiner vorhanden ist: Google Chrome, Chromium, Brave oder Microsoft
+   Edge aus der Paketverwaltung bzw. von der Herstellerseite. Alternativ lädt das Programm auf Wunsch
+   einen eigenen Chromium.
+   *Tipp:* Chromium als **Snap** oder **Flatpak** kann sich wegen der Abschottung nicht immer von
+   Programmen steuern lassen. Funktioniert es nicht, nimm Chrome (`.deb`/`.rpm`) oder den vom Programm
+   geladenen Chromium.
+3. **Starten:** Im Terminal im Programmordner:
+   ```bash
+   ./start.sh
+   ```
+   Meldet das System „Permission denied", gib einmal `chmod +x start.sh start.command` ein, oder starte
+   mit `sh start.sh`.
+4. **Fehlen Systembibliotheken** (Meldung beim Browserstart, typisch bei einem minimalen System und dem
+   vom Programm geladenen Chromium), installiere sie einmalig mit:
+   ```bash
+   sudo ./.venv/bin/python -m playwright install-deps chromium
+   ```
+
+### Ohne Startdateien installieren (für Fortgeschrittene)
+
+Funktioniert überall gleich, wenn du es lieber selbst machst:
+
+```bash
+# im Programmordner
+python3 -m venv .venv                          # Windows: py -3 -m venv .venv
+.venv/bin/pip install -r requirements.txt      # Windows: .venv\Scripts\pip install -r requirements.txt
+.venv/bin/python kleinanzeigen_reinsert.py     # Windows: .venv\Scripts\python kleinanzeigen_reinsert.py
+```
+
+Hast du keinen der genannten Browser: `.venv/bin/python -m playwright install chromium`
+(Windows: `.venv\Scripts\python -m playwright install chromium`).
+
+### Aktualisieren und entfernen
+
+- **Aktualisieren:** Neue ZIP-Datei herunterladen und entpacken. Deine bisherigen Ordner
+  `.browser-profile/` (Login) und `backup/` kannst du in den neuen Ordner kopieren. Mit Git: `git pull`.
+- **Entfernen:** Den Programmordner löschen, mehr ist nicht installiert. (Python selbst bleibt
+  natürlich bestehen und kann wie jedes Programm deinstalliert werden.)
 
 ---
 
