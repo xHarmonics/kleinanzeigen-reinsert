@@ -378,3 +378,7 @@ eigenen Konto. Ob und wie weit das mit den Nutzungsbedingungen von Kleinanzeigen
 du selbst prüfen; die Nutzung erfolgt **auf eigene Verantwortung**. Es wird keine Haftung für
 gelöschte Anzeigen, verlorene Zähler, Kontosperren oder sonstige Folgen übernommen. Nutze das
 Programm maßvoll.
+
+## Lizenz
+
+[MIT](LICENSE). Du darfst das Programm frei nutzen, ändern und weitergeben, ohne jede Gewährleistung.
