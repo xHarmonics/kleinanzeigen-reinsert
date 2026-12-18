@@ -105,6 +105,16 @@ def screenshot(page: Page, name: str) -> Path:
     return path
 
 
+def dump_dialogs(page: Page, name: str) -> None:
+    """Schreibt das HTML aller offenen Dialoge nach screenshots/ (zur Fehlersuche bei geänderten Formularen)."""
+    try:
+        SHOT_DIR.mkdir(exist_ok=True)
+        html = page.evaluate("() => [...document.querySelectorAll('dialog[open]')].map(d => d.outerHTML).join('\\n<!-- ==== -->\\n')")
+        (SHOT_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{name}.html").write_text(html, encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def find_browser() -> Optional[str]:
     """Sucht einen installierten Chromium-basierten Browser (Chrome, Brave, Edge, Chromium)."""
     env = os.environ.get("KLEINANZEIGEN_BROWSER")
@@ -418,6 +428,8 @@ FORM_STATE_JS = """
   out.addressVisible = addr ? addr.checked : false;
   out.streetName = val('#ad-street');
   out.contactName = val('#ad-name');
+  const nameEl = q('#ad-name');  // neuerdings oft gesperrt: der Name kommt dann aus dem Profil
+  out.contactNameEditable = nameEl ? !(nameEl.disabled || nameEl.readOnly) : true;
   const phone = q('input[name="phoneNumber"]');
   out.phoneNumber = phone ? phone.value : '';
 
@@ -649,14 +661,24 @@ def set_field(page: Page, name: str, spec: Dict[str, Any]) -> None:
         loc.first.fill(vals[0] if vals else "")
 
 
+def skipped_fields(new: Dict[str, Any]) -> Set[str]:
+    """Felder, die nicht verglichen werden: vom Nutzer ausgenommene und im neuen Formular gesperrte."""
+    skipped = set(IGNORE_FIELDS)
+    if new.get("contactNameEditable") is False:
+        skipped.add("contactName")  # Name kommt aus dem Profil und ist nicht änderbar
+    return skipped
+
+
 def fill_extra_fields(page: Page, ad: Dict[str, Any]) -> None:
     """Übernimmt alle sonstigen Formularfelder des Originals, die nach dem normalen Ausfüllen noch abweichen."""
     old_fields = ad.get("fields") or {}
     if not old_fields:
         return
-    current = read_form(page).get("fields") or {}
+    state = read_form(page)
+    current = state.get("fields") or {}
+    skip = skipped_fields(state)
     for name, spec in old_fields.items():
-        if name in IGNORE_FIELDS or field_values(spec) == field_values(current.get(name)):
+        if name in skip or field_values(spec) == field_values(current.get(name)):
             continue
         try:
             set_field(page, name, spec)
@@ -688,6 +710,34 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
     def box_values() -> List[str]:
         return [b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all()]
 
+    if dlg.locator('input[type="checkbox"]').count() and not wanted <= set(box_values()):
+        # Neuer Dialog: zeigt zuerst nur die Empfehlung (z. B. Hermes M / DHL 5 kg). Die übrigen
+        # Methoden stecken hinter "Andere Versandmethoden".
+        more = dlg.locator("a, button, [role=button], summary, label, span, div").filter(
+            has_text=re.compile(r"^\s*Andere Versandmethoden\s*$")).last
+        if more.count():
+            dump_dialogs(page, "versand-vorher")
+            before = len(box_values())
+            more.scroll_into_view_if_needed()
+            more.click()
+            # Die Liste kann nachgeladen werden: bis zu 6 s auf neue Checkboxen, Größen oder einen zweiten Dialog warten.
+            for _ in range(12):
+                pause(0.4, 0.6)
+                if (len(box_values()) != before or dlg.locator('input[type="radio"]').count()
+                        or page.locator("dialog[open]").count() > 1):
+                    break
+            dump_dialogs(page, "versand-nachher")
+            if page.locator("dialog[open]").count() > 1:
+                dlg = page.locator("dialog[open]").last  # zweiter, aufgesetzter Dialog
+        if dlg.locator('input[type="checkbox"]').count() and not wanted <= set(box_values()) \
+                and dlg.locator('input[type="radio"]').count() == 0:
+            # Älterer Dialog: er zeigt gleich die Methoden einer anderen Paketgröße -> zurück zur Auswahl.
+            # (Zeigt der Dialog bereits die Paketgrößen, nicht zurückgehen: dort setzt Schritt 1 an.)
+            back = dlg.get_by_role("button", name=re.compile(r"^Zurück$"))
+            if back.count():
+                back.first.click()
+                pause()
+
     if dlg.locator('input[type="checkbox"]').count() == 0:
         # Schritt 1: die Paketgröße finden, deren Methodenliste alle gewünschten IDs enthält
         sizes = [r.get_attribute("value") for r in dlg.locator('input[type="radio"]').all()]
@@ -705,11 +755,23 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
             raise ReinsertError(f"Keine Paketgröße mit den Versandoptionen {sorted(wanted)} gefunden.")
 
     # Schritt 2: genau die gewünschten Methoden an-, alle anderen abwählen
+    if not wanted <= set(box_values()):
+        shot = screenshot(page, "versand-dialog")
+        dump_dialogs(page, "versand-fehler")
+        text = " ".join(dlg.inner_text().split())[:1200]
+        radios = [r.get_attribute("value") or "" for r in dlg.locator('input[type="radio"]').all()]
+        raise ReinsertError(f"Die Versandmethoden {sorted(wanted)} werden im Dialog nicht angeboten "
+                            f"(angeboten: {box_values()}, Größen: {radios}). Screenshot: {shot} Dialog: {text}")
     for box in dlg.locator('input[type="checkbox"]').all():
         value = box.get_attribute("value") or ""
         if box.is_checked() != (value in wanted):
             click_label_or_check_in(dlg, f'input[type="checkbox"][value="{attr_sel(value)}"]')
             pause(0.3, 0.6)
+    chosen = {b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all() if b.is_checked()}
+    if chosen != wanted:
+        shot = screenshot(page, "versand-dialog")
+        raise ReinsertError(f"Versandmethoden konnten nicht gesetzt werden (gewünscht {sorted(wanted)}, "
+                            f"angehakt {sorted(chosen)}). Screenshot: {shot}")
     confirm_dialog(page, dlg)
 
 
@@ -758,8 +820,10 @@ def fill_new_ad(page: Page, ad: Dict[str, Any], image_files: List[str]) -> None:
     if ad["addressVisible"]:
         click_label_or_check(page, "#ad-address-visibility")
         page.locator("#ad-street").fill(ad["streetName"])
-    if ad["contactName"] and page.locator("#ad-name").input_value() != ad["contactName"]:
-        page.locator("#ad-name").fill(ad["contactName"])
+    name_box = page.locator("#ad-name")
+    if (ad["contactName"] and name_box.count() and name_box.input_value() != ad["contactName"]
+            and name_box.is_editable()):  # gesperrtes Feld = Profilname, lässt sich hier nicht ändern
+        name_box.fill(ad["contactName"])
     if ad["phoneNumber"] and page.locator('input[name="phoneNumber"]').count():
         page.locator('input[name="phoneNumber"]').fill(ad["phoneNumber"])
     pause()
@@ -796,8 +860,9 @@ def diff_forms(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
             cmp(f"Eigenschaft {a['key']}", a["value"], new_attrs.get(a["key"]))
     # Alle übrigen benannten Felder: nichts darf im neuen Formular fehlen oder anders sein.
     new_fields = new.get("fields") or {}
+    skip = skipped_fields(new)
     for name, spec in (old.get("fields") or {}).items():
-        if name not in IGNORE_FIELDS:
+        if name not in skip:
             cmp(f"Feld {name}", field_values(spec), field_values(new_fields.get(name)))
     return problems
 
@@ -805,9 +870,14 @@ def diff_forms(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
 def diff_warnings(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     """Felder, die nur im neuen Formular einen Wert haben (z. B. Voreinstellungen). Nur ein Hinweis, kein Abbruch."""
     old_fields = old.get("fields") or {}
-    return [f"Feld {name} hat neu den Wert {field_values(spec)!r}, im Original keinen"
-            for name, spec in (new.get("fields") or {}).items()
-            if name not in IGNORE_FIELDS and field_values(spec) and not field_values(old_fields.get(name))]
+    skip = skipped_fields(new)
+    hints = [f"Feld {name} hat neu den Wert {field_values(spec)!r}, im Original keinen"
+             for name, spec in (new.get("fields") or {}).items()
+             if name not in skip and field_values(spec) and not field_values(old_fields.get(name))]
+    if new.get("contactNameEditable") is False and old.get("contactName") != new.get("contactName"):
+        hints.append(f"Name: Das Formular nimmt den Profilnamen {new.get('contactName')!r} (gesperrt), "
+                     f"die Originalanzeige hatte {old.get('contactName')!r}. Der Name lässt sich dort nicht ändern.")
+    return hints
 
 
 SUBMIT_RX = re.compile(r"^(Anzeige (aufgeben|veröffentlichen|speichern)|Veröffentlichen|Anzeige jetzt aufgeben)$", re.I)
@@ -968,7 +1038,12 @@ def describe_error(page: Page, exc: Exception) -> ReinsertError:
             ".map(d => d.innerText.replace(/\\s+/g,' ').slice(0,400)).join(' | ')")
     except Exception:  # noqa: BLE001
         pass
-    first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
+    lines = str(exc).strip().splitlines()
+    first_line = lines[0] if lines else repr(exc)
+    # Das Aufrufprotokoll von Playwright nennt, WORAUF gewartet wurde (z. B. ein gesperrtes Feld).
+    detail = next((ln.strip(" -") for ln in lines[1:] if "waiting for" in ln or "element is" in ln), "")
+    if detail:
+        first_line += f" [{detail[:160]}]"
     return ReinsertError(f"{first_line} (Screenshot: {shot})" + (f" Offener Dialog: {dialog}" if dialog else ""))
 
 
