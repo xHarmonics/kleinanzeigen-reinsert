@@ -418,6 +418,8 @@ FORM_STATE_JS = """
   out.addressVisible = addr ? addr.checked : false;
   out.streetName = val('#ad-street');
   out.contactName = val('#ad-name');
+  const nameEl = q('#ad-name');  // neuerdings oft gesperrt: der Name kommt dann aus dem Profil
+  out.contactNameEditable = nameEl ? !(nameEl.disabled || nameEl.readOnly) : true;
   const phone = q('input[name="phoneNumber"]');
   out.phoneNumber = phone ? phone.value : '';
 
@@ -649,14 +651,24 @@ def set_field(page: Page, name: str, spec: Dict[str, Any]) -> None:
         loc.first.fill(vals[0] if vals else "")
 
 
+def skipped_fields(new: Dict[str, Any]) -> Set[str]:
+    """Felder, die nicht verglichen werden: vom Nutzer ausgenommene und im neuen Formular gesperrte."""
+    skipped = set(IGNORE_FIELDS)
+    if new.get("contactNameEditable") is False:
+        skipped.add("contactName")  # Name kommt aus dem Profil und ist nicht änderbar
+    return skipped
+
+
 def fill_extra_fields(page: Page, ad: Dict[str, Any]) -> None:
     """Übernimmt alle sonstigen Formularfelder des Originals, die nach dem normalen Ausfüllen noch abweichen."""
     old_fields = ad.get("fields") or {}
     if not old_fields:
         return
-    current = read_form(page).get("fields") or {}
+    state = read_form(page)
+    current = state.get("fields") or {}
+    skip = skipped_fields(state)
     for name, spec in old_fields.items():
-        if name in IGNORE_FIELDS or field_values(spec) == field_values(current.get(name)):
+        if name in skip or field_values(spec) == field_values(current.get(name)):
             continue
         try:
             set_field(page, name, spec)
@@ -758,8 +770,10 @@ def fill_new_ad(page: Page, ad: Dict[str, Any], image_files: List[str]) -> None:
     if ad["addressVisible"]:
         click_label_or_check(page, "#ad-address-visibility")
         page.locator("#ad-street").fill(ad["streetName"])
-    if ad["contactName"] and page.locator("#ad-name").input_value() != ad["contactName"]:
-        page.locator("#ad-name").fill(ad["contactName"])
+    name_box = page.locator("#ad-name")
+    if (ad["contactName"] and name_box.count() and name_box.input_value() != ad["contactName"]
+            and name_box.is_editable()):  # gesperrtes Feld = Profilname, lässt sich hier nicht ändern
+        name_box.fill(ad["contactName"])
     if ad["phoneNumber"] and page.locator('input[name="phoneNumber"]').count():
         page.locator('input[name="phoneNumber"]').fill(ad["phoneNumber"])
     pause()
@@ -796,8 +810,9 @@ def diff_forms(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
             cmp(f"Eigenschaft {a['key']}", a["value"], new_attrs.get(a["key"]))
     # Alle übrigen benannten Felder: nichts darf im neuen Formular fehlen oder anders sein.
     new_fields = new.get("fields") or {}
+    skip = skipped_fields(new)
     for name, spec in (old.get("fields") or {}).items():
-        if name not in IGNORE_FIELDS:
+        if name not in skip:
             cmp(f"Feld {name}", field_values(spec), field_values(new_fields.get(name)))
     return problems
 
@@ -805,9 +820,14 @@ def diff_forms(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
 def diff_warnings(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     """Felder, die nur im neuen Formular einen Wert haben (z. B. Voreinstellungen). Nur ein Hinweis, kein Abbruch."""
     old_fields = old.get("fields") or {}
-    return [f"Feld {name} hat neu den Wert {field_values(spec)!r}, im Original keinen"
-            for name, spec in (new.get("fields") or {}).items()
-            if name not in IGNORE_FIELDS and field_values(spec) and not field_values(old_fields.get(name))]
+    skip = skipped_fields(new)
+    hints = [f"Feld {name} hat neu den Wert {field_values(spec)!r}, im Original keinen"
+             for name, spec in (new.get("fields") or {}).items()
+             if name not in skip and field_values(spec) and not field_values(old_fields.get(name))]
+    if new.get("contactNameEditable") is False and old.get("contactName") != new.get("contactName"):
+        hints.append(f"Name: Das Formular nimmt den Profilnamen {new.get('contactName')!r} (gesperrt), "
+                     f"die Originalanzeige hatte {old.get('contactName')!r}. Der Name lässt sich dort nicht ändern.")
+    return hints
 
 
 SUBMIT_RX = re.compile(r"^(Anzeige (aufgeben|veröffentlichen|speichern)|Veröffentlichen|Anzeige jetzt aufgeben)$", re.I)
@@ -968,7 +988,12 @@ def describe_error(page: Page, exc: Exception) -> ReinsertError:
             ".map(d => d.innerText.replace(/\\s+/g,' ').slice(0,400)).join(' | ')")
     except Exception:  # noqa: BLE001
         pass
-    first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
+    lines = str(exc).strip().splitlines()
+    first_line = lines[0] if lines else repr(exc)
+    # Das Aufrufprotokoll von Playwright nennt, WORAUF gewartet wurde (z. B. ein gesperrtes Feld).
+    detail = next((ln.strip(" -") for ln in lines[1:] if "waiting for" in ln or "element is" in ln), "")
+    if detail:
+        first_line += f" [{detail[:160]}]"
     return ReinsertError(f"{first_line} (Screenshot: {shot})" + (f" Offener Dialog: {dialog}" if dialog else ""))
 
 
