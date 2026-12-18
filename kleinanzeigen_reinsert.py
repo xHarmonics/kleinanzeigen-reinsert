@@ -700,6 +700,13 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
     def box_values() -> List[str]:
         return [b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all()]
 
+    if dlg.locator('input[type="checkbox"]').count() and not wanted <= set(box_values()):
+        # Der Dialog zeigt gleich die Methoden einer anderen Paketgröße: zurück zur Größenauswahl.
+        back = dlg.get_by_role("button", name=re.compile(r"^Zurück$"))
+        if back.count():
+            back.first.click()
+            pause()
+
     if dlg.locator('input[type="checkbox"]').count() == 0:
         # Schritt 1: die Paketgröße finden, deren Methodenliste alle gewünschten IDs enthält
         sizes = [r.get_attribute("value") for r in dlg.locator('input[type="radio"]').all()]
@@ -717,11 +724,21 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
             raise ReinsertError(f"Keine Paketgröße mit den Versandoptionen {sorted(wanted)} gefunden.")
 
     # Schritt 2: genau die gewünschten Methoden an-, alle anderen abwählen
+    if not wanted <= set(box_values()):
+        shot = screenshot(page, "versand-dialog")
+        text = " ".join(dlg.inner_text().split())[:300]
+        raise ReinsertError(f"Die Versandmethoden {sorted(wanted)} werden im Dialog nicht angeboten "
+                            f"(angeboten: {box_values()}). Screenshot: {shot} Dialog: {text}")
     for box in dlg.locator('input[type="checkbox"]').all():
         value = box.get_attribute("value") or ""
         if box.is_checked() != (value in wanted):
             click_label_or_check_in(dlg, f'input[type="checkbox"][value="{attr_sel(value)}"]')
             pause(0.3, 0.6)
+    chosen = {b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all() if b.is_checked()}
+    if chosen != wanted:
+        shot = screenshot(page, "versand-dialog")
+        raise ReinsertError(f"Versandmethoden konnten nicht gesetzt werden (gewünscht {sorted(wanted)}, "
+                            f"angehakt {sorted(chosen)}). Screenshot: {shot}")
     confirm_dialog(page, dlg)
 
 
