@@ -701,11 +701,18 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
         return [b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all()]
 
     if dlg.locator('input[type="checkbox"]').count() and not wanted <= set(box_values()):
-        # Der Dialog zeigt gleich die Methoden einer anderen Paketgröße: zurück zur Größenauswahl.
-        back = dlg.get_by_role("button", name=re.compile(r"^Zurück$"))
-        if back.count():
-            back.first.click()
+        # Neuer Dialog: zeigt zuerst nur die Empfehlung (z. B. Hermes M / DHL 5 kg). Die übrigen
+        # Methoden stecken hinter "Andere Versandmethoden".
+        more = dlg.get_by_text(re.compile(r"Andere Versandmethoden"))
+        if more.count():
+            more.first.click()
             pause()
+        if not wanted <= set(box_values()):
+            # Älterer Dialog: er zeigt gleich die Methoden einer anderen Paketgröße -> zurück zur Auswahl.
+            back = dlg.get_by_role("button", name=re.compile(r"^Zurück$"))
+            if back.count():
+                back.first.click()
+                pause()
 
     if dlg.locator('input[type="checkbox"]').count() == 0:
         # Schritt 1: die Paketgröße finden, deren Methodenliste alle gewünschten IDs enthält
@@ -726,9 +733,10 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
     # Schritt 2: genau die gewünschten Methoden an-, alle anderen abwählen
     if not wanted <= set(box_values()):
         shot = screenshot(page, "versand-dialog")
-        text = " ".join(dlg.inner_text().split())[:300]
+        text = " ".join(dlg.inner_text().split())[:1200]
+        radios = [r.get_attribute("value") or "" for r in dlg.locator('input[type="radio"]').all()]
         raise ReinsertError(f"Die Versandmethoden {sorted(wanted)} werden im Dialog nicht angeboten "
-                            f"(angeboten: {box_values()}). Screenshot: {shot} Dialog: {text}")
+                            f"(angeboten: {box_values()}, Größen: {radios}). Screenshot: {shot} Dialog: {text}")
     for box in dlg.locator('input[type="checkbox"]').all():
         value = box.get_attribute("value") or ""
         if box.is_checked() != (value in wanted):
