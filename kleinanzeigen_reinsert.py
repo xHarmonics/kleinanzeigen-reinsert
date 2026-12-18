@@ -87,6 +87,18 @@ def pause(lo: float = 0.4, hi: float = 1.1) -> None:
     time.sleep(random.uniform(lo, hi))
 
 
+def error_text(exc: BaseException) -> str:
+    """Erste Zeile einer Fehlermeldung (Playwright hängt sein Aufrufprotokoll an die weiteren Zeilen)."""
+    lines = str(exc).strip().splitlines()
+    return lines[0] if lines else repr(exc)
+
+
+def browser_closed(exc: BaseException) -> bool:
+    """True, wenn der Fehler heißt: Das Browserfenster wurde geschlossen (der Lauf ist dann nicht fortsetzbar)."""
+    text = str(exc)
+    return "has been closed" in text or "Target closed" in text or "closed while reading" in text
+
+
 def rx_exact(text: str) -> "re.Pattern[str]":
     return re.compile(r"^\s*" + re.escape(text) + r"\s*$")
 
@@ -280,7 +292,8 @@ def ensure_logged_in(page: Page, wait_minutes: int = 10) -> None:
     except PWTimeout:
         say("Seite lädt langsam, warte weiter ...")
     # Weiterleitungen (Login, Bot-Check) abwarten, ohne vorschnell abzubrechen.
-    deadline = time.time() + wait_minutes * 60
+    started = time.time()
+    deadline = started + wait_minutes * 60
     announced = False
     stable_since: Optional[float] = None
     while time.time() < deadline:
@@ -294,7 +307,7 @@ def ensure_logged_in(page: Page, wait_minutes: int = 10) -> None:
                 return
         else:
             stable_since = None
-            if not announced and time.time() > deadline - wait_minutes * 60 + 8:
+            if not announced and time.time() - started > 8:
                 say("Bitte logge dich jetzt im geöffneten Browserfenster bei Kleinanzeigen ein "
                     "(bzw. bestätige dort den Bot-Check). Danach geht es hier automatisch weiter. "
                     f"Ich warte bis zu {wait_minutes} Minuten ...")
@@ -503,12 +516,15 @@ def backup_ad(ctx: BrowserContext, ad: Dict[str, Any]) -> Path:
 # --------------------------------------------------------------------------
 # Neue Anzeige anlegen
 # --------------------------------------------------------------------------
-def click_label_or_check(page: Page, selector: str) -> None:
-    """Radio/Checkbox sind optisch ersetzt; Klick auf das Label ist am zuverlässigsten."""
-    el = page.locator(selector).first
+def click_label_or_check(root, selector: str) -> None:
+    """Radio/Checkbox sind optisch ersetzt; Klick auf das Label ist am zuverlässigsten.
+
+    root: die Seite oder ein Dialog-Locator, in dem gesucht wird.
+    """
+    el = root.locator(selector).first
     el_id = el.get_attribute("id")
     if el_id:
-        label = page.locator(f'label[for="{attr_sel(el_id)}"]').first
+        label = root.locator(f'label[for="{attr_sel(el_id)}"]').first
         if label.count():
             label.click()
             return
@@ -603,7 +619,7 @@ def fill_attribute(page: Page, a: Dict[str, Any]) -> None:
         page.locator(name_sel).first.locator("xpath=..").locator('button[aria-haspopup="dialog"]').click()
         dlg = page.locator("dialog[open]").first
         dlg.wait_for()
-        click_label_or_check_in(dlg, f'input[value="{attr_sel(value)}"]')
+        click_label_or_check(dlg, f'input[value="{attr_sel(value)}"]')
         confirm_dialog(page, dlg)
     elif kind == "radio":
         click_label_or_check(page, f'{name_sel}[value="{attr_sel(value)}"]')
@@ -684,19 +700,7 @@ def fill_extra_fields(page: Page, ad: Dict[str, Any]) -> None:
             set_field(page, name, spec)
             pause(0.3, 0.7)
         except Exception as exc:  # noqa: BLE001
-            reason = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
-            say(f"  ! Feld '{name}' konnte nicht übernommen werden: {reason}")
-
-
-def click_label_or_check_in(dlg, selector: str) -> None:
-    el = dlg.locator(selector).first
-    el_id = el.get_attribute("id")
-    if el_id:
-        label = dlg.locator(f'label[for="{attr_sel(el_id)}"]').first
-        if label.count():
-            label.click()
-            return
-    el.check(force=True)
+            say(f"  ! Feld '{name}' konnte nicht übernommen werden: {error_text(exc)}")
 
 
 def set_shipping_options(page: Page, ids: List[str]) -> None:
@@ -743,7 +747,7 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
         sizes = [r.get_attribute("value") for r in dlg.locator('input[type="radio"]').all()]
         found = False
         for size in sizes:
-            click_label_or_check_in(dlg, f'input[type="radio"][value="{attr_sel(size or "")}"]')
+            click_label_or_check(dlg, f'input[type="radio"][value="{attr_sel(size or "")}"]')
             dlg.get_by_role("button", name=re.compile(r"^Weiter$")).click()
             pause()
             if wanted <= set(box_values()):
@@ -765,7 +769,7 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
     for box in dlg.locator('input[type="checkbox"]').all():
         value = box.get_attribute("value") or ""
         if box.is_checked() != (value in wanted):
-            click_label_or_check_in(dlg, f'input[type="checkbox"][value="{attr_sel(value)}"]')
+            click_label_or_check(dlg, f'input[type="checkbox"][value="{attr_sel(value)}"]')
             pause(0.3, 0.6)
     chosen = {b.get_attribute("value") or "" for b in dlg.locator('input[type="checkbox"]').all() if b.is_checked()}
     if chosen != wanted:
@@ -1007,8 +1011,9 @@ def reinsert_one(ctx: BrowserContext, page: Page, ad_id: str, *, dry_run: bool,
     except Exception as exc:  # noqa: BLE001
         raise ReinsertError(f"Fehler nach dem Absenden: {exc}. Die neue Anzeige ist evtl. online, die alte wurde "
                             "nicht gelöscht.", False)
-    say(f"  Neue Anzeige online: {new_id or created[0]['id']}")
-    log_event({"event": "published", "old": ad_id, "new": new_id or created[0]["id"], "title": ad["title"]})
+    new_id = new_id or created[0]["id"]  # `created` ist hier sicher nicht leer (sonst wäre oben abgebrochen worden)
+    say(f"  Neue Anzeige online: {new_id}")
+    log_event({"event": "published", "old": ad_id, "new": new_id, "title": ad["title"]})
 
     if keep_old:
         say("  Alte Anzeige bleibt bestehen (--keep-old).")
@@ -1038,13 +1043,13 @@ def describe_error(page: Page, exc: Exception) -> ReinsertError:
             ".map(d => d.innerText.replace(/\\s+/g,' ').slice(0,400)).join(' | ')")
     except Exception:  # noqa: BLE001
         pass
-    lines = str(exc).strip().splitlines()
-    first_line = lines[0] if lines else repr(exc)
+    message = error_text(exc)
     # Das Aufrufprotokoll von Playwright nennt, WORAUF gewartet wurde (z. B. ein gesperrtes Feld).
-    detail = next((ln.strip(" -") for ln in lines[1:] if "waiting for" in ln or "element is" in ln), "")
+    detail = next((ln.strip(" -") for ln in str(exc).strip().splitlines()[1:]
+                   if "waiting for" in ln or "element is" in ln), "")
     if detail:
-        first_line += f" [{detail[:160]}]"
-    return ReinsertError(f"{first_line} (Screenshot: {shot})" + (f" Offener Dialog: {dialog}" if dialog else ""))
+        message += f" [{detail[:160]}]"
+    return ReinsertError(f"{message} (Screenshot: {shot})" + (f" Offener Dialog: {dialog}" if dialog else ""))
 
 
 def run_batch(ctx: BrowserContext, page: Page, ads: List[Dict[str, Any]], *, dry_run: bool,
@@ -1061,7 +1066,7 @@ def run_batch(ctx: BrowserContext, page: Page, ads: List[Dict[str, Any]], *, dry
         except (KeyboardInterrupt, SystemExit, BlockedError):
             raise  # bei einer Sperre sofort den ganzen Lauf beenden, keine weitere Anfrage mehr
         except Exception as exc:  # noqa: BLE001  (ReinsertError + unerwartete Playwright-Fehler)
-            if "has been closed" in str(exc) or "Target closed" in str(exc):
+            if browser_closed(exc):
                 raise
             raise_if_denied()
             err = describe_error(page, exc)
@@ -1169,12 +1174,12 @@ def filter_ads(ads: List[Dict[str, Any]], only: List[str], limit: Optional[int])
     """Wählt aus der Anzeigenliste die zu bearbeitenden aus (ohne pausierte und reservierte)."""
     usable = []
     for a in ads:
+        if only and a["id"] not in only:
+            continue  # nicht gewählt: keine Meldung (bei --ad sonst Rauschen durch fremde pausierte Anzeigen)
         if a["paused"]:
             say(f"  überspringe pausiert: {a['title']}")
         elif a["reserved"]:
             say(f"  überspringe reserviert: {a['title']}")
-        elif only and a["id"] not in only:
-            continue
         else:
             usable.append(a)
     return usable[:limit] if limit else usable
@@ -1317,14 +1322,13 @@ def main() -> int:
         say(f"\nFEHLER: {exc}")
         return 1
     except PWError as exc:
-        text = str(exc)
-        if "has been closed" in text or "Target closed" in text or "closed while reading" in text:
+        if browser_closed(exc):
             say("\nDas Browserfenster wurde geschlossen. Bitte lass es offen, solange das Script läuft.")
-        elif "Executable doesn't exist" in text:
+        elif "Executable doesn't exist" in str(exc):
             say("\nBrowser nicht gefunden. Installiere Chrome, Brave oder Edge, oder führe aus: "
                 "python -m playwright install chromium")
         else:
-            say(f"\nFEHLER: {text.strip().splitlines()[0] if text.strip() else exc!r}")
+            say(f"\nFEHLER: {error_text(exc)}")
         return 1
 
 
