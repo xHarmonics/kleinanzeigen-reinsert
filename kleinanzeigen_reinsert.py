@@ -729,8 +729,10 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
             dump_dialogs(page, "versand-nachher")
             if page.locator("dialog[open]").count() > 1:
                 dlg = page.locator("dialog[open]").last  # zweiter, aufgesetzter Dialog
-        if not wanted <= set(box_values()):
+        if dlg.locator('input[type="checkbox"]').count() and not wanted <= set(box_values()) \
+                and dlg.locator('input[type="radio"]').count() == 0:
             # Älterer Dialog: er zeigt gleich die Methoden einer anderen Paketgröße -> zurück zur Auswahl.
+            # (Zeigt der Dialog bereits die Paketgrößen, nicht zurückgehen: dort setzt Schritt 1 an.)
             back = dlg.get_by_role("button", name=re.compile(r"^Zurück$"))
             if back.count():
                 back.first.click()
