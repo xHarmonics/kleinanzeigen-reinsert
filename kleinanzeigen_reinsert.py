@@ -105,6 +105,16 @@ def screenshot(page: Page, name: str) -> Path:
     return path
 
 
+def dump_dialogs(page: Page, name: str) -> None:
+    """Schreibt das HTML aller offenen Dialoge nach screenshots/ (zur Fehlersuche bei geänderten Formularen)."""
+    try:
+        SHOT_DIR.mkdir(exist_ok=True)
+        html = page.evaluate("() => [...document.querySelectorAll('dialog[open]')].map(d => d.outerHTML).join('\\n<!-- ==== -->\\n')")
+        (SHOT_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{name}.html").write_text(html, encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def find_browser() -> Optional[str]:
     """Sucht einen installierten Chromium-basierten Browser (Chrome, Brave, Edge, Chromium)."""
     env = os.environ.get("KLEINANZEIGEN_BROWSER")
@@ -703,10 +713,22 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
     if dlg.locator('input[type="checkbox"]').count() and not wanted <= set(box_values()):
         # Neuer Dialog: zeigt zuerst nur die Empfehlung (z. B. Hermes M / DHL 5 kg). Die übrigen
         # Methoden stecken hinter "Andere Versandmethoden".
-        more = dlg.get_by_text(re.compile(r"Andere Versandmethoden"))
+        more = dlg.locator("a, button, [role=button], summary, label, span, div").filter(
+            has_text=re.compile(r"^\s*Andere Versandmethoden\s*$")).last
         if more.count():
-            more.first.click()
-            pause()
+            dump_dialogs(page, "versand-vorher")
+            before = len(box_values())
+            more.scroll_into_view_if_needed()
+            more.click()
+            # Die Liste kann nachgeladen werden: bis zu 6 s auf neue Checkboxen, Größen oder einen zweiten Dialog warten.
+            for _ in range(12):
+                pause(0.4, 0.6)
+                if (len(box_values()) != before or dlg.locator('input[type="radio"]').count()
+                        or page.locator("dialog[open]").count() > 1):
+                    break
+            dump_dialogs(page, "versand-nachher")
+            if page.locator("dialog[open]").count() > 1:
+                dlg = page.locator("dialog[open]").last  # zweiter, aufgesetzter Dialog
         if not wanted <= set(box_values()):
             # Älterer Dialog: er zeigt gleich die Methoden einer anderen Paketgröße -> zurück zur Auswahl.
             back = dlg.get_by_role("button", name=re.compile(r"^Zurück$"))
@@ -733,6 +755,7 @@ def set_shipping_options(page: Page, ids: List[str]) -> None:
     # Schritt 2: genau die gewünschten Methoden an-, alle anderen abwählen
     if not wanted <= set(box_values()):
         shot = screenshot(page, "versand-dialog")
+        dump_dialogs(page, "versand-fehler")
         text = " ".join(dlg.inner_text().split())[:1200]
         radios = [r.get_attribute("value") or "" for r in dlg.locator('input[type="radio"]').all()]
         raise ReinsertError(f"Die Versandmethoden {sorted(wanted)} werden im Dialog nicht angeboten "
