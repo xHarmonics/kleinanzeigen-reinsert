@@ -450,7 +450,7 @@ FORM_STATE_JS = """
   // unbemerkt verloren geht (Autos, Immobilien, Jobs ... haben viele Spezialfelder).
   const SKIP = /^(_csrf|trackingId|postAdWenkseSessionId|adId|adDraftUuid|articles|marketingOptIn|adImages\\[.*|attributeMap\\[.*|shippingOptions\\[.*)$/;
   const NOT_FIELD = ['button', 'submit', 'reset', 'image', 'file', 'password'];
-  const fields = {}, hidden = {};
+  const fields = {}, hidden = {}, locked = {};
   for (const e of f.elements) {
     const name = e.name;
     if (!name || SKIP.test(name)) continue;
@@ -458,12 +458,16 @@ FORM_STATE_JS = """
     if (NOT_FIELD.includes(t) || e.tagName === 'FIELDSET' || e.tagName === 'OUTPUT') continue;
     if (e.closest('dialog') || e.closest('#ad-category-picker')) continue;
     if (t === 'hidden') { (hidden[name] = hidden[name] || []).push(e.value); continue; }
+    // Gesperrte Felder (disabled/readonly) lassen sich nicht ausfüllen und werden nicht abgeschickt.
+    const lk = !!(e.disabled || e.readOnly);
+    locked[name] = name in locked ? locked[name] && lk : lk;
     const kind = (t === 'radio' || t === 'checkbox') ? t : (e.tagName === 'SELECT' ? 'select' : 'text');
     const d = fields[name] || (fields[name] = {kind, values: []});
     if (kind === 'radio' || kind === 'checkbox') { if (e.checked) d.values.push(e.value || 'on'); }
     else if (e.value !== '') d.values.push(e.value);
   }
   out.fields = fields;
+  out.lockedFields = Object.keys(locked).filter(k => locked[k]);
   out.hiddenFields = hidden;  // nur zur Diagnose im Backup, wird nicht verglichen
   return out;
 }
@@ -680,8 +684,11 @@ def set_field(page: Page, name: str, spec: Dict[str, Any]) -> None:
 def skipped_fields(new: Dict[str, Any]) -> Set[str]:
     """Felder, die nicht verglichen werden: vom Nutzer ausgenommene und im neuen Formular gesperrte."""
     skipped = set(IGNORE_FIELDS)
+    skipped.update(new.get("lockedFields") or [])  # gesperrt (disabled/readonly): nicht änder- und nicht abschickbar
     if new.get("contactNameEditable") is False:
         skipped.add("contactName")  # Name kommt aus dem Profil und ist nicht änderbar
+    if not new.get("addressVisible"):
+        skipped.add("streetName")  # Straße wird ohne Haken "Vollständige Adresse anzeigen" nie veröffentlicht
     return skipped
 
 
@@ -881,6 +888,14 @@ def diff_warnings(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     if new.get("contactNameEditable") is False and old.get("contactName") != new.get("contactName"):
         hints.append(f"Name: Das Formular nimmt den Profilnamen {new.get('contactName')!r} (gesperrt), "
                      f"die Originalanzeige hatte {old.get('contactName')!r}. Der Name lässt sich dort nicht ändern.")
+    new_fields = new.get("fields") or {}
+    for name in sorted(set(new.get("lockedFields") or []) - IGNORE_FIELDS - {"contactName", "streetName"}):
+        if field_values(old_fields.get(name)) != field_values(new_fields.get(name)):
+            hints.append(f"Feld {name} ist im neuen Formular gesperrt und weicht vom Original ab (nicht änderbar).")
+    if not new.get("addressVisible") and field_values(new_fields.get("streetName")) != field_values(
+            old_fields.get("streetName")):
+        hints.append("Straße: vom Profil vorbelegt, aber gesperrt und ohne „Vollständige Adresse anzeigen“ "
+                     "nicht sichtbar. Die Anzeige zeigt wie das Original nur PLZ und Ort.")
     return hints
 
 
