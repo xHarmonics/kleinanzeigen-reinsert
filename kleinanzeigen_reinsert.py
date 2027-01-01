@@ -8,12 +8,13 @@ Beschreibung, Kategorie, Eigenschaften, Preis, Versand, Ort, Bilder) neu ein
 und löscht danach die alte Anzeige. Dadurch rutscht die Anzeige wieder ganz
 nach oben.
 
-Funktioniert für jeden Account: Es wird kein Passwort gespeichert. Du loggst
-dich einmal selbst im geöffneten Browserfenster ein (`login`), die Session
-bleibt danach im lokalen Browser-Profil erhalten.
+Funktioniert für jeden Account: Es wird kein Passwort gespeichert. Das Script
+öffnet ein privates Browserfenster, in dem du dich selbst einloggst; danach
+bleibt nichts gespeichert. Mit `--keep-login` (oder `login`) bleibt die Session
+stattdessen im lokalen Browser-Profil erhalten.
 
 Befehle:
-    login      Browser öffnen und einloggen (einmalig)
+    login      einloggen und den Login dauerhaft speichern (wie --keep-login)
     list       Aktive Anzeigen auflisten
     backup     Anzeigen (Text + Bilder) lokal sichern, ohne etwas zu ändern
     reinsert   Anzeigen neu einstellen (mit --dry-run nur vorbereiten)
@@ -168,18 +169,16 @@ def chromium_installed(pw) -> bool:
         return False
 
 
-def open_context(pw, headless: bool, browser_path: Optional[str]) -> BrowserContext:
-    PROFILE_DIR.mkdir(exist_ok=True)
+def open_context(pw, headless: bool, browser_path: Optional[str], keep_login: bool = False) -> BrowserContext:
+    """Öffnet den Browser. Standard: privates Fenster ohne gespeicherte Daten (Login bei jedem Start neu).
+    Mit keep_login stattdessen ein dauerhaftes Profil in .browser-profile (Login bleibt erhalten)."""
     exe = browser_path or find_browser()
     kwargs: Dict[str, Any] = dict(
-        user_data_dir=str(PROFILE_DIR),
         headless=headless,
-        locale="de-DE",
-        timezone_id="Europe/Berlin",
-        no_viewport=True,
         ignore_default_args=["--enable-automation"],
         args=["--disable-blink-features=AutomationControlled"],
     )
+    ctx_opts: Dict[str, Any] = dict(locale="de-DE", timezone_id="Europe/Berlin", no_viewport=True)
     if exe:
         kwargs["executable_path"] = exe
         say(f"Browser: {exe}")
@@ -191,10 +190,27 @@ def open_context(pw, headless: bool, browser_path: Optional[str]) -> BrowserCont
                 raise ReinsertError("Ohne Browser kann das Script nicht arbeiten. Installiere Chrome, Brave "
                                     "oder Edge und starte neu.")
             subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
-    ctx = pw.chromium.launch_persistent_context(**kwargs)
+    if keep_login:
+        PROFILE_DIR.mkdir(exist_ok=True)
+        ctx = pw.chromium.launch_persistent_context(user_data_dir=str(PROFILE_DIR), **kwargs, **ctx_opts)
+        say("Login wird dauerhaft in .browser-profile gespeichert.")
+    else:
+        ctx = pw.chromium.launch(**kwargs).new_context(**ctx_opts)  # privat: nichts wird gespeichert
+        say("Privates Fenster: Es wird nichts gespeichert, du loggst dich bei jedem Start neu ein.")
     ctx.set_default_timeout(20_000)
     ctx.on("response", _on_response)
     return ctx
+
+
+def close_context(ctx: BrowserContext) -> None:
+    """Schließt Kontext und (beim privaten Fenster) den Browser; Fehler sind egal (evtl. schon geschlossen)."""
+    browser = ctx.browser
+    for closer in (ctx.close, browser.close if browser else None):
+        try:
+            if closer:
+                closer()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def log_event(event: Dict[str, Any]) -> None:
@@ -1206,6 +1222,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "Ohne Befehl läuft 'auto': einloggen, dann alle aktiven Anzeigen automatisch neu einstellen.")
     p.add_argument("--browser-path", help="Pfad zu Chrome/Brave/Edge (sonst automatische Suche; "
                                           "oder Umgebungsvariable KLEINANZEIGEN_BROWSER)")
+    p.add_argument("--keep-login", action="store_true",
+                   help="Login dauerhaft im Ordner .browser-profile speichern (Standard: privates Fenster, "
+                        "bei jedem Start neu einloggen)")
     p.add_argument("--ignore-block", action="store_true",
                    help=f"Wartezeit nach einer Sperre durch Kleinanzeigen ({BLOCK_COOLDOWN_MIN} Min.) übergehen")
     sub = p.add_subparsers(dest="cmd")
@@ -1220,7 +1239,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--ignore-field", action="append", default=[], metavar="NAME",
                    help="Formularfeld vom Vergleich ausnehmen (mehrfach möglich)")
     sub.add_parser("menu", help="interaktives Menü")
-    sub.add_parser("login", help="Browser öffnen und einmalig einloggen")
+    sub.add_parser("login", help="einmalig einloggen und den Login dauerhaft speichern (wie --keep-login)")
     sub.add_parser("list", help="aktive Anzeigen auflisten")
     b = sub.add_parser("backup", help="Anzeigen lokal sichern (ändert nichts)")
     b.add_argument("--ad", action="append", default=[], help="nur diese Anzeigen-ID (mehrfach möglich)")
@@ -1251,7 +1270,8 @@ def run(args: argparse.Namespace) -> int:
     check_cooldown(args.ignore_block)  # vor dem Browserstart, damit nach einer Sperre keine Anfrage rausgeht
     IGNORE_FIELDS.update(getattr(args, "ignore_field", None) or [])
     with sync_playwright() as pw:
-        ctx = open_context(pw, headless=False, browser_path=args.browser_path)
+        ctx = open_context(pw, headless=False, browser_path=args.browser_path,
+                           keep_login=args.keep_login or args.cmd == "login")
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             ensure_logged_in(page)
@@ -1277,7 +1297,8 @@ def run(args: argparse.Namespace) -> int:
                 return run_batch(ctx, page, ads, dry_run=args.dry_run, keep_old=args.keep_old,
                                  assume_yes=True, delay=args.delay, known_ids={a["id"] for a in all_ads})
             if args.cmd == "login":
-                say("Eingeloggt. Du kannst das Fenster jetzt schließen und das Script normal starten.")
+                say("Eingeloggt und gespeichert. Ab jetzt startest du das Script mit --keep-login, "
+                    "dann musst du dich nicht mehr einloggen.")
                 return 0
             if args.cmd == "list":
                 for a in list_ads(page, reuse_current=True):
@@ -1297,10 +1318,7 @@ def run(args: argparse.Namespace) -> int:
             return run_batch(ctx, page, ads, dry_run=args.dry_run, keep_old=args.keep_old,
                              assume_yes=args.yes, delay=args.delay, known_ids={a["id"] for a in all_ads})
         finally:
-            try:
-                ctx.close()
-            except Exception:  # noqa: BLE001  (Browser evtl. schon vom Nutzer geschlossen)
-                pass
+            close_context(ctx)
 
 
 def main() -> int:

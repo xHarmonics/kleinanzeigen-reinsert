@@ -50,10 +50,11 @@ beliebigen Ordner entpacken. (Wer Git kennt: `git clone` geht natürlich auch.)
 
 1. **Einrichtung (nur beim allerersten Start):** Das Programm richtet sich selbst ein (ca. 1 Minute,
    Internet nötig).
-2. **Einloggen:** Es öffnet sich ein Browserfenster. Bist du noch nicht eingeloggt, **logge dich dort
-   ganz normal ein** (ggf. erst das Cookie-Banner wegklicken). Dein Passwort tippst du nur dort ein, das
-   Programm sieht und speichert es nicht. Das Programm wartet bis zu 10 Minuten und **macht danach
-   automatisch weiter**. Beim nächsten Start bist du schon eingeloggt.
+2. **Einloggen:** Es öffnet sich ein **privates Browserfenster** (wie ein Inkognito-Tab, ohne deine
+   Cookies und Konten). **Logge dich dort ganz normal ein** (ggf. erst das Cookie-Banner wegklicken).
+   Dein Passwort tippst du nur dort ein, das Programm sieht und speichert es nicht. Das Programm wartet
+   bis zu 10 Minuten und **macht danach automatisch weiter**. Nach dem Lauf ist nichts gespeichert, beim
+   nächsten Start loggst du dich neu ein. Willst du das nicht, starte mit `--keep-login` (siehe Cheat Sheet).
 3. **Countdown:** Das Programm zeigt, welche Anzeigen es neu einstellen wird, und zählt **15 Sekunden**
    herunter. Wer das nicht möchte, bricht jetzt mit **Strg+C** ab oder schließt das Fenster. Es ist dann
    nichts passiert.
@@ -183,7 +184,8 @@ Hast du keinen der genannten Browser: `.venv/bin/python -m playwright install ch
 ### Aktualisieren und entfernen
 
 - **Aktualisieren:** Neue ZIP-Datei herunterladen und entpacken. Deine bisherigen Ordner
-  `.browser-profile/` (Login) und `backup/` kannst du in den neuen Ordner kopieren. Mit Git: `git pull`.
+  `backup/` (und, falls du `--keep-login` nutzt, `.browser-profile/`) kannst du in den neuen Ordner
+  kopieren. Mit Git: `git pull`.
 - **Entfernen:** Den Programmordner löschen, mehr ist nicht installiert. (Python selbst bleibt
   natürlich bestehen und kann wie jedes Programm deinstalliert werden.)
 
@@ -250,7 +252,7 @@ to PATH" ankreuzen und danach `start.bat` erneut starten.
 das Angebot zum Herunterladen eines eigenen Browsers bestätigen. Einen bestimmten Browser erzwingen:
 Umgebungsvariable `KLEINANZEIGEN_BROWSER` auf den Pfad der Programmdatei setzen.
 
-**Das Programm wartet ewig auf den Login** – Im Browserfenster einloggen. Siehst du eine Seite „Ich bin
+**Das Programm wartet ewig auf den Login** – Im geöffneten privaten Browserfenster einloggen. Siehst du eine Seite „Ich bin
 kein Roboter" oder ein Cookie-Banner, dort bestätigen bzw. entscheiden. Das Programm wartet bis zu 10 Minuten.
 
 **„Das Browserfenster wurde geschlossen"** – Das Fenster darf während eines Laufs nicht geschlossen
@@ -290,7 +292,7 @@ Beispiele nutzen `./start.sh`, unter Windows einfach `start.bat` schreiben.
 | *nur Datei öffnen* = `auto` | Login → Liste → 15 s Countdown → **alle** aktiven Anzeigen neu einstellen | **ja** |
 | `auto --dry-run` | wie `auto`, aber nur Probelauf | nein (evtl. ein Entwurf) |
 | `menu` | interaktives Menü (auswählen, sichern, Probelauf, neu einstellen) | je nach Auswahl |
-| `login` | nur einloggen | nein |
+| `login` | einloggen und den Login dauerhaft speichern (wie `--keep-login`) | nein |
 | `list` | aktive Anzeigen mit ID anzeigen | nein |
 | `backup` | Text und Bilder nach `backup/` sichern | nein (nur lokale Dateien) |
 | `reinsert` | neu einstellen, **fragt vor jeder Anzeige** nach | **ja** |
@@ -308,6 +310,7 @@ Beispiele nutzen `./start.sh`, unter Windows einfach `start.bat` schreiben.
 | `--yes` | `reinsert` | nicht vor jeder Anzeige nachfragen | fragt nach |
 | `--ignore-field NAME` | `auto`, `reinsert` | dieses Formularfeld beim Vergleich mit dem Original ignorieren (mehrfach möglich) | keins |
 | `--ignore-block` | alle (**vor** dem Befehl) | 2-Stunden-Wartezeit nach einer Sperre durch Kleinanzeigen übergehen (nicht empfohlen) | aus |
+| `--keep-login` | alle (**vor** dem Befehl) | Login dauerhaft in `.browser-profile/` speichern, statt bei jedem Start im privaten Fenster neu einzuloggen | aus (privat) |
 | `--browser-path PFAD` | alle (**vor** dem Befehl) | bestimmten Browser verwenden; alternativ Umgebungsvariable `KLEINANZEIGEN_BROWSER` | automatisch |
 | `-h`, `--help` | alle | Hilfe anzeigen | |
 
@@ -323,6 +326,7 @@ Beispiele nutzen `./start.sh`, unter Windows einfach `start.bat` schreiben.
 ./start.sh auto --limit 3 --delay 60
 ./start.sh backup                   # nur sichern
 ./start.sh menu                     # Menü
+./start.sh --keep-login             # Login dauerhaft merken (kein privates Fenster)
 ./start.sh reinsert --ad 1234567890 --yes
 ./start.sh --browser-path "/Pfad/zum/Browser" list
 ```
@@ -344,15 +348,16 @@ unter Windows `.venv\Scripts\python kleinanzeigen_reinsert.py <Befehl>`.
 | `start.bat`, `start.command`, `start.sh` | Starter für Windows / macOS / Linux |
 | `kleinanzeigen_reinsert.py` | das eigentliche Programm |
 | `requirements.txt` | benötigtes Paket ([Playwright](https://playwright.dev/python/)) |
-| `.browser-profile/` | **deine Login-Session** (wie ein normales Browserprofil) |
+| `.browser-profile/` | **deine Login-Session**, nur mit `--keep-login` oder `login` angelegt |
 | `backup/` | Sicherungen deiner Anzeigen (Text + Bilder) |
 | `screenshots/`, `reinsert-log.jsonl` | Fehlerbilder und Protokoll |
 | `.blocked` | Zeitstempel einer Sperre durch Kleinanzeigen (wird bei Erfolg wieder gelöscht) |
 
 Alles läuft **lokal auf deinem Rechner**. Es gibt keinen Server und keine Weitergabe von Daten, das
 Programm kommuniziert nur mit kleinanzeigen.de. Dein Passwort wird nicht gespeichert, nur die
-Browser-Session. Alle lokalen Ordner/Dateien stehen in der `.gitignore`. **Gib den Ordner
-`.browser-profile/` niemals weiter**, denn wer ihn hat, ist in deinem Konto eingeloggt.
+Browser-Session, und die nur, wenn du `--keep-login` nutzt. Alle lokalen Ordner/Dateien stehen in der
+`.gitignore`. **Gib den Ordner `.browser-profile/` niemals weiter**, denn wer ihn hat, ist in deinem
+Konto eingeloggt.
 
 ## Technik in Kürze
 
